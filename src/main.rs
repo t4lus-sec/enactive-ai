@@ -102,8 +102,8 @@ s0ma
     s0ma --recall-eval                 run them: recall and MRR per search arm
 
 `=static` leaves out everything archive-derived or time-dependent: the memory
-checkpoint, continuity threads and unconsolidated episodic memory. It is what belongs in front of an archive stretch
-cut from an arbitrary date; the full form is what the ablation probe compares.
+checkpoint, continuity threads and unconsolidated episodic memory. It belongs in front of an archive stretch
+cut from an arbitrary date; the ablation probe compares the full form.
 
 Options for all three:
     --with-mcp          connect MCP servers, so the [MCP] block and the mcp_*

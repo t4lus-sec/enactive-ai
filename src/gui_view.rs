@@ -66,6 +66,22 @@ pub(super) enum Pick {
     MemorySection(usize),
     /// A projects subtab.
     Subtab(View),
+    /// The audit tab's section, by its index.
+    AuditSection(usize),
+    /// A row of the audit tab's list (or of its portfolio), by its index.
+    AuditRow(usize),
+    /// A file's group in the audit tab's map: opens it code first.
+    AuditFile(String),
+    /// The claim view's pane, by its index.
+    ClaimPane(usize),
+    /// A clause in the claim view, by its number.
+    Clause(usize),
+    /// A line of the claim view's code pane.
+    CodeLine(usize),
+    /// The board reference in the claim view: the board's tab at it.
+    ClaimBoard,
+    /// An audit (at a claim) from a board: the audit tab at it.
+    OpenAudit(String, Option<String>),
 }
 
 /// Where a click lands: a frame's row, its columns `from..to`.

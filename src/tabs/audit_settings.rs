@@ -32,7 +32,7 @@ const ROWS: [(&str, &str, Kind, &str); 12] = [
     ("time-all", "in all", Kind::Steps, "the audit's time budget"),
     ("depth", "depth", Kind::Choice, "the deepest check"),
     ("gate", "gate", Kind::Choice, "when checking starts"),
-    ("post", "post", Kind::Choice, "what reaches the board"),
+    ("post", "post", Kind::Choice, "results posted to the board"),
     ("mutants", "mutants", Kind::Switch, "checks vetted by breaking the code"),
     ("back-translation", "read-back", Kind::Switch, "a fresh reader restates each check"),
     ("loophole", "loopholes", Kind::Switch, "a hunt for gaps in passing checks"),

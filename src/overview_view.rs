@@ -6,11 +6,20 @@
 //! ❯ reasoning     forced xhigh                       ←→ change
 //!   loop          off                                ⏎ turn on
 //!   voice         off                                ⏎ turn on
+//!   machine       its VM                             ⏎ change
 //!   daily sleep   02:00                              ⏎ set
 //!   time zone     America/Denver (UTC-7)             ⏎ set
 //!   s0ma
 //!   goal          active · ship the share tab        p pause · r resume · x clear
 //!   jobs          1 open: confidential-audit
+//!   mcp
+//!   model
+//!   server        https://openrouter.ai/api          ⏎ set
+//!   model         vendor/model-name                  ⏎ set
+//!   api key       set, ends …3f9a                    ⏎ set · x clear
+//!   type          hosted API                         ⏎ change
+//!   window        from the API's list                ⏎ set
+//!   embeddings    off                                ⏎ turn on
 //!   mcp
 //!   github        connected · stdio · 12/12 tools    ⏎ reload
 //!   mcp.json      2 servers · ~/s0ma/mcp.json        e edit · a add a server
@@ -21,6 +30,10 @@
 //! on`, `/sleep set 0200`, `/mcp reload github`), run by the app as typed:
 //! its reply shows in the footer, and the row follows once the app has said
 //! what it is now. During a turn changes wait for it to end.
+//!
+//! The api key is typed into a field that shows a dot for each character,
+//! and goes to the app as its own action (`Action::ModelKey`), never as a
+//! command: it is not echoed, kept in a history or shown in a reply.
 //!
 //! `mcp.json` is edited here in the operator's editor (`e`, or `a` with a new
 //! server's block put in to fill): what he saves is checked as s0ma would
@@ -49,15 +62,26 @@ enum Row {
     Voice,
     /// s0ma's access to its machine.
     Vm,
+    /// Where the agent works: its VM, or this computer (`machine.rs`).
+    Machine,
     Sleep,
     Tz,
     Goal,
+    /// The audit policy new projects start with (`/audit policy`).
+    AuditPolicy,
     Jobs,
     /// Where s0ma's commands run: in shells he sees, or outside them.
     Shells,
     /// What runs on s0ma's machine without a turn: watches, background
     /// commands.
     Watches,
+    /// The model server (`model_config.rs`).
+    ModelServer,
+    ModelName,
+    ModelKey,
+    ModelType,
+    ModelWindow,
+    Embeddings,
     Server(String),
     McpConfig,
 }
@@ -66,6 +90,11 @@ enum Row {
 enum Field {
     Sleep,
     Tz,
+    ModelServer,
+    ModelName,
+    /// Shown as dots.
+    ModelKey,
+    ModelWindow,
 }
 
 struct Input {
@@ -129,7 +158,8 @@ fn watches_detail(watches: &crate::overview::Watches) -> String {
 }
 
 fn rows(snapshot: &Snapshot) -> Vec<Row> {
-    let mut rows = vec![Row::Reasoning, Row::WorkerReasoning, Row::Loop, Row::Voice, Row::Vm, Row::Sleep, Row::Tz, Row::Context, Row::Goal, Row::Jobs, Row::Shells, Row::Watches];
+    let mut rows = vec![Row::Reasoning, Row::WorkerReasoning, Row::Loop, Row::Voice, Row::Vm, Row::Machine, Row::Sleep, Row::Tz, Row::Context, Row::Goal, Row::AuditPolicy, Row::Jobs, Row::Shells, Row::Watches];
+    rows.extend([Row::ModelServer, Row::ModelName, Row::ModelKey, Row::ModelType, Row::ModelWindow, Row::Embeddings]);
     rows.extend(snapshot.mcp.iter().map(|server| Row::Server(server.name.clone())));
     rows.push(Row::McpConfig);
     rows
@@ -230,6 +260,28 @@ fn on_off(on: bool) -> Line {
     if on { vec![(Style::Success, "on".into())] } else { vec![(Style::Dim, "off".into())] }
 }
 
+/// A model setting's value, and where it came from when that is not here.
+fn model_value(value: Line, from: crate::model_config::Source) -> Line {
+    let mut line = value;
+    if from == crate::model_config::Source::Env {
+        line.push((Style::Dim, " · from the environment".into()));
+    }
+    line
+}
+
+/// The field a row is typed into, if it has one.
+fn field_of(row: &Row) -> Option<Field> {
+    Some(match row {
+        Row::Sleep => Field::Sleep,
+        Row::Tz => Field::Tz,
+        Row::ModelServer => Field::ModelServer,
+        Row::ModelName => Field::ModelName,
+        Row::ModelKey => Field::ModelKey,
+        Row::ModelWindow => Field::ModelWindow,
+        _ => return None,
+    })
+}
+
 pub(super) fn body(tab: &mut Open, width: usize, rows_left: usize) -> (Vec<Line>, Footer) {
     refresh(tab);
     let state = &mut tab.overview;
@@ -249,10 +301,14 @@ pub(super) fn body(tab: &mut Open, width: usize, rows_left: usize) -> (Vec<Line>
         if *row == Row::Context {
             out.push(heading("s0ma"));
         }
+        if *row == Row::ModelServer {
+            out.push(heading("model"));
+        }
         if matches!(row, Row::Server(_) | Row::McpConfig) && !matches!(all.get(index.wrapping_sub(1)), Some(Row::Server(_))) {
             out.push(heading("mcp"));
         }
-        let typed = state.input.as_ref().filter(|input| matches!((row, input.field), (Row::Sleep, Field::Sleep) | (Row::Tz, Field::Tz)));
+        let typed = state.input.as_ref().filter(|input| field_of(row) == Some(input.field));
+        let model = &snapshot.model;
         let (name, value, action): (String, Line, String) = match row {
             Row::Reasoning => ("reasoning".into(), vec![(Style::Plain, snapshot.reasoning.clone())], "←→ change".into()),
             Row::WorkerReasoning => (
@@ -266,6 +322,18 @@ pub(super) fn body(tab: &mut Open, width: usize, rows_left: usize) -> (Vec<Line>
                 "vm access".into(),
                 if snapshot.vm_access { vec![(Style::Plain, "on".into())] } else { vec![(Style::Problem, "[!] off".into())] },
                 format!("⏎ turn {}", if snapshot.vm_access { "off" } else { "on" }),
+            ),
+            Row::Machine => (
+                "machine".into(),
+                {
+                    let name = |host: bool| if host { "this computer" } else { "its VM" };
+                    let mut value = vec![(if snapshot.machine_host { Style::Warn } else { Style::Plain }, name(snapshot.machine_host).to_string())];
+                    if let Some(next) = snapshot.machine_next {
+                        value.push((Style::Work, format!(" → {} at the next start", name(next))));
+                    }
+                    value
+                },
+                "⏎ change".into(),
             ),
             Row::Sleep => (
                 "daily sleep".into(),
@@ -289,6 +357,14 @@ pub(super) fn body(tab: &mut Open, width: usize, rows_left: usize) -> (Vec<Line>
                 if snapshot.goal_set { "p pause · r resume · x clear".into() } else { "/goal <objective> sets one".into() },
             ),
             Row::Context => ("context".into(), context_value(snapshot.context.as_ref()), String::new()),
+            Row::AuditPolicy => (
+                "audits".into(),
+                {
+                    let policy = crate::audit::store().and_then(|store| store.default_policy().ok()).unwrap_or_default();
+                    vec![(if policy == crate::audit::Policy::Auto { Style::Warn } else { Style::Plain }, policy.label().to_string()), (Style::Dim, " · for new projects".into())]
+                },
+                "←→ change".into(),
+            ),
             Row::Jobs => ("jobs".into(), vec![(Style::Plain, first_line(&crate::overview::bare(&snapshot.jobs)))], String::new()),
             Row::Shells => (
                 "commands".into(),
@@ -300,6 +376,42 @@ pub(super) fn body(tab: &mut Open, width: usize, rows_left: usize) -> (Vec<Line>
                 String::new(),
             ),
             Row::Watches => ("watches".into(), watches_value(&snapshot.watches), String::new()),
+            Row::ModelServer => (
+                "server".into(),
+                model_value(
+                    vec![(if model.warning.is_some() { Style::Problem } else { Style::Plain }, model.server.clone())],
+                    model.server_from,
+                ),
+                "⏎ set".into(),
+            ),
+            Row::ModelName => ("model".into(), model_value(vec![(Style::Plain, model.model.clone())], model.model_from), "⏎ set".into()),
+            Row::ModelKey => (
+                "api key".into(),
+                match &model.key {
+                    Some(key) => model_value(vec![(if model.warning.is_some() { Style::Problem } else { Style::Plain }, key.clone())], model.key_from),
+                    None => vec![(Style::Dim, "not set".into())],
+                },
+                if model.key.is_some() && model.key_from == crate::model_config::Source::Saved { "⏎ set · x clear".into() } else { "⏎ set".into() },
+            ),
+            Row::ModelType => (
+                "type".into(),
+                model_value(vec![(Style::Plain, if model.hosted { "hosted API".into() } else { "local engine".into() })], model.hosted_from),
+                "⏎ change".into(),
+            ),
+            Row::ModelWindow => (
+                "window".into(),
+                match model.context {
+                    Some(tokens) => model_value(vec![(Style::Plain, format!("{} tokens", group_digits(tokens)))], model.context_from),
+                    None if model.hosted => vec![(Style::Dim, "from the API's list".into())],
+                    None => vec![(Style::Dim, "from the engine".into())],
+                },
+                "⏎ set".into(),
+            ),
+            Row::Embeddings => (
+                "embeddings".into(),
+                model_value(on_off(model.embeddings), model.embeddings_from),
+                format!("⏎ turn {}", if model.embeddings { "off" } else { "on" }),
+            ),
             Row::Server(name) => {
                 let server = snapshot.mcp.iter().find(|server| server.name == *name);
                 let (state_style, word, detail) = match server {
@@ -338,10 +450,16 @@ pub(super) fn body(tab: &mut Open, width: usize, rows_left: usize) -> (Vec<Line>
                 let label = match input.field {
                     Field::Sleep => "at (0200, or off) › ",
                     Field::Tz => "zone (UTC-6, America/Denver, or off) › ",
+                    Field::ModelServer => "url (https://…/v1, or default) › ",
+                    Field::ModelName => "name (as the server lists it, or default) › ",
+                    Field::ModelKey => "key (pasted; never shown) › ",
+                    Field::ModelWindow => "tokens (200000, or auto) › ",
                 };
-                let before: String = input.text[..input.cursor].iter().collect();
-                let at: String = input.text.get(input.cursor).map_or(" ".to_string(), |c| c.to_string());
-                let after: String = input.text.get(input.cursor + 1..).map(|rest| rest.iter().collect()).unwrap_or_default();
+                // A key is a dot for each character, never the character.
+                let shown: Vec<char> = if input.field == Field::ModelKey { vec!['•'; input.text.len()] } else { input.text.clone() };
+                let before: String = shown[..input.cursor].iter().collect();
+                let at: String = shown.get(input.cursor).map_or(" ".to_string(), |c| c.to_string());
+                let after: String = shown.get(input.cursor + 1..).map(|rest| rest.iter().collect()).unwrap_or_default();
                 out.push(vec![
                     (Style::Cursor, "❯ ".into()),
                     (Style::Bold, format!("{name:<14}")),
@@ -359,15 +477,23 @@ pub(super) fn body(tab: &mut Open, width: usize, rows_left: usize) -> (Vec<Line>
     }
 
     // What the selected row holds, in full.
+    let model = &snapshot.model;
     let detail: String = match &selected {
         Some(Row::Reasoning) => "How hard s0ma thinks: auto picks per turn; instruct, low, medium and xhigh force one (/mode).".into(),
         Some(Row::WorkerReasoning) => "How hard subagents think, with s0ma's own settings at that level: instruct (no thinking), low, medium or xhigh. Kept across restarts; subagents started from now on take it (/mode workers).".into(),
+        Some(Row::AuditPolicy) => "Whether s0ma may start an audit for a new project: ask (it proposes, you start it in Alt+U), auto (it starts \
+            them within the ceilings you set), off (it can't). Each project's own is /board audits <board> off|ask|auto.".into(),
         Some(Row::Loop) => "On, s0ma keeps taking turns on its own; off, it waits for you (/loop).".into(),
         Some(Row::Voice) => snapshot.voice.clone(),
         Some(Row::Vm) if snapshot.vm_access => "On, s0ma and its subagents use its machine: commands, shells, the desktop and browser, /share files, \
             board tests and reports, MCP servers in the VM. Off, every one of those is refused at once, mid-turn too, until it is on again (/vm).".into(),
         Some(Row::Vm) => "Off: s0ma's commands, shells, desktop, browser, /share files, board tests and VM MCP servers are refused, for its subagents too, \
             and each turn tells it so. The share sync and file previews carry on. ⏎ or /vm on gives the machine back.".into(),
+        Some(Row::Machine) => "Where the agent works. Its VM: commands, shells, the browser and desktop are in a virtual machine of its own. \
+            This computer (host mode, for a setup with no VM): commands and shells run here, as you, among your files; the shared folder \
+            is ~/s0ma-share itself; the browser and desktop tools are off. Taken up at the next start, and the first time, approval mode \
+            is turned on so every command waits for you (/machine)."
+            .into(),
         Some(Row::Sleep) => snapshot.sleep.clone(),
         Some(Row::Tz) => snapshot.tz.clone(),
         Some(Row::Goal) => crate::overview::bare(&snapshot.goal),
@@ -381,6 +507,34 @@ pub(super) fn body(tab: &mut Open, width: usize, rows_left: usize) -> (Vec<Line>
         Some(Row::Shells) => "S0MA_VM_EXEC_IN_NETBOX=off is set: vm_exec runs commands through the guest runner, in no shell. \
             Each still shows on the page as a tool call; unset it to see them in shells again.".into(),
         Some(Row::Watches) => watches_detail(&snapshot.watches),
+        Some(Row::ModelServer | Row::ModelName | Row::ModelKey | Row::ModelType | Row::ModelWindow | Row::Embeddings) => {
+            let mut text = match selected {
+                Some(Row::ModelServer) => "Where the model is served: a local engine (http://127.0.0.1:8001), or a hosted API's base URL, \
+                    such as https://openrouter.ai/api/v1 or https://api.openai.com/v1. From the next request (/model server)."
+                    .to_string(),
+                Some(Row::ModelName) => "The model's name as the server lists it (its /v1/models), such as vendor/model-name (/model name).".into(),
+                Some(Row::ModelKey) => "Sent with every request to the model server as a bearer token, and nowhere else. Kept in data/model.json, \
+                    which only you can read; never shown here, never in a reply or the transcript. Paste it after ⏎. \
+                    S0MA_LLM_API_KEY, when set, wins."
+                    .into(),
+                Some(Row::ModelType) => "Local engine: ds41d or vLLM, with their extensions (template options, priorities, kept prompts, exact token counts). \
+                    Hosted API: any OpenAI-compatible service; requests carry only the standard fields, token counts are estimated \
+                    on the safe side, and the knowledge pass (which needs a base model's probabilities) is off (/model type)."
+                    .into(),
+                Some(Row::ModelWindow) => format!(
+                    "How many tokens the model takes in one request; s0ma folds its context to stay inside it. Unset, a local engine says \
+                     and a hosted API's model list is read, or {} tokens assumed (/model context).",
+                    group_digits(crate::model_config::ASSUMED_HOSTED_CONTEXT)
+                ),
+                _ => "On, a local embedding server (127.0.0.1:8081) gives semantic archive and fact search, episode reminders and the \
+                    per-turn skill match. Off, for a machine with no local models: search is by keywords, and those are off (/embeddings)."
+                    .into(),
+            };
+            if let Some(warning) = &model.warning {
+                text.push_str(&format!("\n[!] {warning}"));
+            }
+            text
+        }
         Some(Row::McpConfig) => CONFIG_HELP.into(),
         Some(Row::Server(name)) => match snapshot.mcp.iter().find(|server| server.name == *name) {
             Some(server) => {
@@ -478,11 +632,22 @@ pub(super) fn key(tab: &mut Open, key: &KeyEvent) -> Outcome {
             let next = if key.code == KeyCode::Left { (index + MODES.len() - 1) % MODES.len() } else { (index + 1) % MODES.len() };
             send(tab, format!("/mode {}", MODES[next]));
         }
+        KeyCode::Left | KeyCode::Right | KeyCode::Enter if row == Some(Row::AuditPolicy) => {
+            const POLICIES: [&str; 3] = ["off", "ask", "auto"];
+            let now = crate::audit::store().and_then(|store| store.default_policy().ok()).unwrap_or_default();
+            let index = POLICIES.iter().position(|p| *p == now.label()).unwrap_or(1);
+            let next = if key.code == KeyCode::Left { (index + 2) % 3 } else { (index + 1) % 3 };
+            send(tab, format!("/audit policy {}", POLICIES[next]));
+        }
         KeyCode::Enter | KeyCode::Char(' ') if row == Some(Row::Loop) => {
             send(tab, format!("/loop {}", if snapshot.looping { "off" } else { "on" }));
         }
         KeyCode::Enter | KeyCode::Char(' ') if row == Some(Row::Voice) => {
             send(tab, format!("/voice {}", if snapshot.voice_on { "off" } else { "on" }));
+        }
+        KeyCode::Enter | KeyCode::Char(' ') if row == Some(Row::Machine) => {
+            let next = snapshot.machine_next.unwrap_or(snapshot.machine_host);
+            send(tab, format!("/machine {}", if next { "vm" } else { "host" }));
         }
         KeyCode::Enter | KeyCode::Char(' ') if row == Some(Row::Vm) => {
             send(tab, format!("/vm {}", if snapshot.vm_access { "off" } else { "on" }));
@@ -500,6 +665,27 @@ pub(super) fn key(tab: &mut Open, key: &KeyEvent) -> Outcome {
         }
         KeyCode::Enter if row == Some(Row::Tz) => {
             tab.overview.input = Some(Input { field: Field::Tz, text: Vec::new(), cursor: 0 });
+        }
+        KeyCode::Enter if matches!(row, Some(Row::ModelServer | Row::ModelName | Row::ModelWindow)) => {
+            let model = &snapshot.model;
+            let (field, now) = match row {
+                Some(Row::ModelServer) => (Field::ModelServer, model.server.clone()),
+                Some(Row::ModelName) => (Field::ModelName, model.model.clone()),
+                _ => (Field::ModelWindow, model.context.map(|tokens| tokens.to_string()).unwrap_or_default()),
+            };
+            let text: Vec<char> = now.chars().collect();
+            tab.overview.input = Some(Input { field, cursor: text.len(), text });
+        }
+        // Never filled with the key there is: it is typed (pasted) anew.
+        KeyCode::Enter if row == Some(Row::ModelKey) => {
+            tab.overview.input = Some(Input { field: Field::ModelKey, text: Vec::new(), cursor: 0 });
+        }
+        KeyCode::Char('x') if row == Some(Row::ModelKey) && snapshot.model.key.is_some() => send(tab, "/model key clear".into()),
+        KeyCode::Enter | KeyCode::Char(' ') if row == Some(Row::ModelType) => {
+            send(tab, format!("/model type {}", if snapshot.model.hosted { "local" } else { "hosted" }));
+        }
+        KeyCode::Enter | KeyCode::Char(' ') if row == Some(Row::Embeddings) => {
+            send(tab, format!("/embeddings {}", if snapshot.model.embeddings { "off" } else { "on" }));
         }
         KeyCode::Char('p') if row == Some(Row::Goal) && snapshot.goal_set => send(tab, "/goal pause".into()),
         KeyCode::Char('r') if row == Some(Row::Goal) && snapshot.goal_set => send(tab, "/goal resume".into()),
@@ -535,15 +721,30 @@ fn typing(tab: &mut Open, key: &KeyEvent) {
             let input = tab.overview.input.take().expect("typed");
             let text: String = input.text.iter().collect::<String>().trim().to_string();
             if text.is_empty() || text.contains(char::is_whitespace) {
-                return tab.note("one word: 0200, UTC-6, America/Denver, or off", true);
+                return tab.note(
+                    match input.field {
+                        Field::Sleep | Field::Tz => "one word: 0200, UTC-6, America/Denver, or off",
+                        Field::ModelKey => "a key is one word, with no spaces · nothing saved",
+                        _ => "one word, with no spaces",
+                    },
+                    true,
+                );
             }
-            send(
-                tab,
-                match input.field {
-                    Field::Sleep => format!("/sleep set {text}"),
-                    Field::Tz => format!("/tz {text}"),
+            match input.field {
+                Field::Sleep => send(tab, format!("/sleep set {text}")),
+                Field::Tz => send(tab, format!("/tz {text}")),
+                Field::ModelServer => send(tab, format!("/model server {text}")),
+                Field::ModelName => send(tab, format!("/model name {text}")),
+                Field::ModelWindow => send(tab, format!("/model context {text}")),
+                // Its own action, not a command: never echoed or kept.
+                Field::ModelKey => match act(Action::ModelKey { key: crate::model_config::Secret(text) }) {
+                    Ok(said) => {
+                        tab.note(said, false);
+                        tab.overview.asked = None;
+                    }
+                    Err(error) => tab.note(error, true),
                 },
-            );
+            }
         }
         KeyCode::Backspace if input.cursor > 0 => {
             input.cursor -= 1;
@@ -899,8 +1100,8 @@ mod tests {
         assert_eq!(context_value(Some(&Ok((84_213, 262_144))))[0].0, Style::Plain);
         assert_eq!(context_value(Some(&Err("no server".into())))[0].1, "not measured");
         assert!(shown.contains("subagents") && shown.contains("medium"), "the subagents' level: {shown}");
-        // Down to github: its tools in the strip.
-        for _ in 0..12 {
+        // Down to github (past the machine's, the audits' and the model's rows): its tools in the strip.
+        for _ in 0..20 {
             let _ = super::key(&mut tab, &key(KeyCode::Down));
         }
         let (lines, _) = body(&mut tab, 100, 30);
@@ -927,6 +1128,9 @@ mod tests {
         let _ = super::key(&mut tab, &key(KeyCode::Enter));
         assert!(crate::vm_access::allowed());
         crate::vm_access::set_for_test(true);
+        // The machine: this computer, from the next start.
+        let _ = super::key(&mut tab, &key(KeyCode::Down));
+        let _ = super::key(&mut tab, &key(KeyCode::Enter));
         // Daily sleep: typed.
         let _ = super::key(&mut tab, &key(KeyCode::Down));
         let _ = super::key(&mut tab, &key(KeyCode::Enter));
@@ -953,9 +1157,69 @@ mod tests {
         let _ = super::key(&mut tab, &key(KeyCode::Enter));
         assert_eq!(
             take_commands(),
-            ["/mode auto", "/mode workers xhigh", "/loop on", "/voice on", "/vm on", "/sleep set 0330", "/goal pause", "/goal clear", "/mcp reload github"]
+            ["/mode auto", "/mode workers xhigh", "/loop on", "/voice on", "/vm on", "/machine host", "/sleep set 0330", "/goal pause", "/goal clear", "/mcp reload github"]
         );
         assert_eq!(super::key(&mut tab, &key(KeyCode::Esc)), Outcome::Closed);
+    }
+
+    #[test]
+    fn the_model_section_sets_the_server_and_takes_a_key_it_never_shows() {
+        let _queue = QUEUE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = take_commands();
+        let model = crate::model_config::Shown { server: "http://127.0.0.1:8001".into(), model: "qwen38-nvfp4".into(), embeddings: true, ..Default::default() };
+        publish(Snapshot { model, ..snapshot() });
+        let mut tab = Open::new(super::super::View::Overview);
+        tab.overview.asked = None;
+        let (lines, _) = body(&mut tab, 110, 60);
+        let shown = text(&lines);
+        for expected in ["model", "server", "http://127.0.0.1:8001", "api key", "not set", "local engine", "window", "embeddings"] {
+            assert!(shown.contains(expected), "{expected}: {shown}");
+        }
+        let retype = |tab: &mut Open, text: &str| {
+            let _ = super::key(tab, &key(KeyCode::Enter));
+            let typed = tab.overview.input.as_ref().map_or(0, |input| input.text.len());
+            for _ in 0..typed {
+                let _ = super::key(tab, &key(KeyCode::Backspace));
+            }
+            paste(tab, text);
+            let _ = super::key(tab, &key(KeyCode::Enter));
+        };
+        // The server: from what it is now, to a hosted API's (past the audits' row).
+        for _ in 0..14 {
+            let _ = super::key(&mut tab, &key(KeyCode::Down));
+        }
+        let _ = super::key(&mut tab, &key(KeyCode::Enter));
+        let typed: String = tab.overview.input.as_ref().unwrap().text.iter().collect();
+        assert_eq!(typed, "http://127.0.0.1:8001", "starts from what is set");
+        let _ = super::key(&mut tab, &key(KeyCode::Esc));
+        retype(&mut tab, "https://openrouter.ai/api/v1");
+        let _ = super::key(&mut tab, &key(KeyCode::Down));
+        retype(&mut tab, "vendor/model-x");
+        // The key: dots while typed, its own action when entered, never a command.
+        let _ = super::key(&mut tab, &key(KeyCode::Down));
+        let _ = super::key(&mut tab, &key(KeyCode::Enter));
+        paste(&mut tab, "sk-or-v1-0123456789abcdef");
+        let (lines, _) = body(&mut tab, 110, 60);
+        let shown = text(&lines);
+        assert!(shown.contains(&"•".repeat(25)) && !shown.contains("0123456789"), "{shown}");
+        let _ = super::key(&mut tab, &key(KeyCode::Enter));
+        assert_eq!(crate::model_config::api_key().as_deref(), Some("sk-or-v1-0123456789abcdef"));
+        // Saved quietly (the row says so once the app answers), and never said.
+        assert!(tab.note.is_none(), "{:?}", tab.note);
+        // The type, the window and embeddings.
+        let _ = super::key(&mut tab, &key(KeyCode::Down));
+        let _ = super::key(&mut tab, &key(KeyCode::Enter));
+        let _ = super::key(&mut tab, &key(KeyCode::Down));
+        retype(&mut tab, "200000");
+        let _ = super::key(&mut tab, &key(KeyCode::Down));
+        let _ = super::key(&mut tab, &key(KeyCode::Enter));
+        let commands = take_commands();
+        assert_eq!(
+            commands,
+            ["/model server https://openrouter.ai/api/v1", "/model name vendor/model-x", "/model type hosted", "/model context 200000", "/embeddings off"]
+        );
+        assert!(commands.iter().all(|command| crate::overview::allowed(command)));
+        assert!(!crate::overview::allowed("/model key sk-or-v1-0123456789abcdef"), "a key is never a queued command");
     }
 
     #[test]

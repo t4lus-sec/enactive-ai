@@ -1318,7 +1318,7 @@ pub(super) fn key(tab: &mut Open, key: &KeyEvent) -> Outcome {
             }
         }
         KeyCode::Char('x') if twice(tab, 'x', &id, format!("x again drops {id}")) => act(tab, "drop", ""),
-        KeyCode::Char('a') if twice(tab, 'a', &id, format!("a again accepts what {id} waits on")) => {
+        KeyCode::Char('a') if twice(tab, 'a', &id, format!("a again accepts {id}")) => {
             if claim.as_ref().is_some_and(|c| c.weaker.is_some()) {
                 note(tab, crate::audit::run::accept_weaker(&store, &name, &id));
             } else {

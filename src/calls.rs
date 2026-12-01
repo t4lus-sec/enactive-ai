@@ -1546,7 +1546,7 @@ pub fn purge_window(
     // under the line that was about to name them. The barrier the recorder
     // already has for this waits for the queue to drain.
     if let Some(recorder) = RECORDER.get() && !recorder.sync(Duration::from_secs(30)) {
-        return Err("the call store's writer did not finish what was queued within 30 s, so a call of the job \
+        return Err("the call store's writer did not finish its queue within 30 s, so a call of the job \
                     could still be written after this; nothing was removed"
             .into());
     }
@@ -1693,7 +1693,7 @@ pub fn purge_fragments(data_dir: &Path, fragments: &[String]) -> Result<PurgedCa
     }
     let _lock = crate::mistakes::lock_mistakes(data_dir, Duration::from_secs(600))?;
     if let Some(recorder) = RECORDER.get() && !recorder.sync(Duration::from_secs(30)) {
-        return Err("the call store's writer did not finish what was queued within 30 s, so a call holding the \
+        return Err("the call store's writer did not finish its queue within 30 s, so a call holding the \
                     text could still be written after this; nothing was removed"
             .into());
     }

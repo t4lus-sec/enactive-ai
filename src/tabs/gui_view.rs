@@ -17,7 +17,8 @@
 //!   presses Enter: a double-click opens.
 //! - **Menus.** A right-click selects the row under it and opens a menu of
 //!   what the footer offers for it (`Menu`): ↑↓ and Enter or a click to
-//!   choose, Esc or a click elsewhere to close.
+//!   choose, Esc or a click elsewhere to close. On a code block of the
+//!   agent's conversation, the menu copies the block (`Click::Copy`).
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::cell::RefCell;
@@ -43,6 +44,8 @@ pub(super) enum Click {
     Approve,
     /// Select this row of the view (`Pick` says which, the view knows how).
     Pick(Pick),
+    /// Copy this text to the clipboard (a code block of the conversation).
+    Copy(String),
 }
 
 /// A row a view can select by a click.

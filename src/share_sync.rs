@@ -508,6 +508,10 @@ pub fn start() {
     if std::env::var("S0MA_SHARE_SYNC").is_ok_and(|value| matches!(value.trim(), "off" | "0" | "false" | "no")) {
         return;
     }
+    // Host mode: the shared folder is this computer's, with nothing to sync.
+    if crate::machine::on_host() && crate::share::share_dir() == crate::share::receive_dir().display().to_string().trim_end_matches('/') {
+        return;
+    }
     let root = crate::share::receive_dir();
     let dir = crate::share::share_dir();
     if let Ok(mut status) = STATUS.lock() {

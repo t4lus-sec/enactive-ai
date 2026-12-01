@@ -384,6 +384,9 @@ fn ago(stamp: &str, now: DateTime<Local>) -> String {
 
 /// Who holds a claim: the subagent's tab and short id.
 fn holder(run_id: &str) -> String {
+    if let Some(audit) = run_id.strip_prefix("audit:") {
+        return format!("audit·{audit}");
+    }
     match tab_of(run_id) {
         Some(number) => format!("alt {number} · {}", short_id(run_id)),
         None => short_id(run_id),
@@ -650,6 +653,11 @@ pub fn header(snapshot: &Snapshot, width: usize, now: DateTime<Local>) -> Vec<Li
         steps.push((style, piece));
     }
     lines.push(steps);
+    // Its audits and its audit policy: only on a project that has one, or a
+    // policy of its own (one without looks as it always did).
+    if let Some(value) = audits_row(&board.name) {
+        lines.extend(field("audits", value));
+    }
     // A proposed solution's case is under the head, with what the operator can say
     // (`proposal`).
     if let Some(outcome) = board.outcome.as_ref().filter(|_| board.status != BoardStatus::ProposedSolved) {
@@ -657,6 +665,95 @@ pub fn header(snapshot: &Snapshot, width: usize, now: DateTime<Local>) -> Vec<Li
     }
     lines.push(Vec::new());
     lines
+}
+
+/// The board head's audits row: its audits (a proposal marked `[!]`), each
+/// opening the audit tab, and its policy. None on a board with no audit and
+/// no policy of its own. Read at most every two seconds per board; the
+/// clickable spans are made anew each frame.
+fn audits_row(board_name: &str) -> Option<Vec<(Style, String)>> {
+    type Row = Option<(Vec<(String, Style, String, bool)>, String)>;
+    thread_local! {
+        static SEEN: std::cell::RefCell<HashMap<String, (Row, std::time::Instant)>> = std::cell::RefCell::new(HashMap::new());
+    }
+    let cached = SEEN.with(|seen| seen.borrow().get(board_name).filter(|(_, at)| at.elapsed() < std::time::Duration::from_secs(2)).map(|(row, _)| row.clone()));
+    let row: Row = match cached {
+        Some(row) => row,
+        None => {
+            let row = (|| -> Row {
+                let store = crate::audit::store()?;
+                let audits = crate::audit_ops::for_board(board_name);
+                if audits.is_empty() && !store.has_policy(board_name).unwrap_or(false) {
+                    return None;
+                }
+                let items = audits
+                    .iter()
+                    .map(|audit| {
+                        let (mark, status) = audit.status_mark();
+                        let (look, text) = if audit.status == crate::audit::Status::Proposed {
+                            (Style::Warn, format!("[!] audit proposed {}", audit.name))
+                        } else {
+                            (Style::Plain, format!("{} {mark} {status}", audit.name))
+                        };
+                        (audit.name.clone(), look, text, audit.board.as_deref() != Some(board_name))
+                    })
+                    .collect();
+                Some((items, store.policy(board_name).unwrap_or_default().label().to_string()))
+            })();
+            SEEN.with(|seen| seen.borrow_mut().insert(board_name.to_string(), (row.clone(), std::time::Instant::now())));
+            row
+        }
+    };
+    let (items, policy) = row?;
+    let mut value: Vec<(Style, String)> = Vec::new();
+    for (name, look, text, linked) in items {
+        let click = super::gui_view::Click::Pick(super::gui_view::Pick::OpenAudit(name, None));
+        value.push(super::gui_view::hot(look, text, click));
+        if linked {
+            value.push((Style::Dim, " (linked)".into()));
+        }
+        value.push((Style::Dim, "  ".into()));
+    }
+    value.push((Style::Dim, format!("policy {policy}")));
+    Some(value)
+}
+
+/// An audit result's reference in a finding: `audit:<name>/c<N>`.
+fn audit_ref(statement: &str) -> Option<(String, String)> {
+    let at = statement.find("audit:")?;
+    let rest = &statement[at + 6..];
+    let end = rest.find(|c: char| c.is_whitespace() || matches!(c, ')' | ',' | ']')).unwrap_or(rest.len());
+    let (audit, claim) = rest[..end].split_once('/')?;
+    Some((audit.to_string(), claim.to_string()))
+}
+
+/// The audit holding a lead, in one line: its status and counts, its name
+/// opening the audit tab.
+fn audit_head(name: &str) -> Vec<(Style, String)> {
+    let click = super::gui_view::Click::Pick(super::gui_view::Pick::OpenAudit(name.to_string(), None));
+    let mut out = vec![super::gui_view::hot(Style::Accent, name.to_string(), click)];
+    if let Some(store) = crate::audit::store()
+        && let Ok(Some(audit)) = store.audit(name)
+    {
+        let claims = store.claims(name).unwrap_or_default();
+        let (mark, status) = audit.status_mark();
+        let failing = claims.iter().filter(|c| c.verdict == crate::audit::Verdict::Fails && !c.waived).count();
+        let holding = claims.iter().filter(|c| c.verdict == crate::audit::Verdict::Holds).count();
+        let waiting = claims.iter().filter(|c| c.mark().0 == "[!]").count();
+        out.push((Style::Warn, format!("  {mark} {status}")));
+        out.push((Style::Dim, format!(" · {} claims", claims.len())));
+        if failing > 0 {
+            out.push((Style::Danger, format!(" · [-] {failing} failing")));
+        }
+        if holding > 0 {
+            out.push((Style::Success, format!(" · [+] {holding} hold")));
+        }
+        if waiting > 0 {
+            out.push((Style::Warn, format!(" · [!] {waiting}")));
+        }
+    }
+    out.push((Style::Dim, " · click opens it (Alt+U)".into()));
+    out
 }
 
 /// The selected node in full, for the strip under the tree.
@@ -696,6 +793,9 @@ pub fn detail(tree: &Tree, snapshot: &Snapshot, node: usize, width: usize, now: 
             if let Some(fact) = &intent.closed_by_fact {
                 out.extend(field("closed by", vec![(Style::Status, short(fact))]));
             }
+            if let Some(audit) = intent.claimed_by.as_deref().and_then(|by| by.strip_prefix("audit:")) {
+                out.extend(field("audit", audit_head(audit)));
+            }
         }
         Kind::Finding(i) => {
             let fact = &snapshot.facts[i];
@@ -712,6 +812,10 @@ pub fn detail(tree: &Tree, snapshot: &Snapshot, node: usize, width: usize, now: 
                 (Style::Dim, format!("  · {} · by {who} · {} ago", fact.basis.label(), ago(&fact.created_at, now))),
             ]);
             out.extend(flow(&[(Style::Bold, format!("  {}", fact.statement))], width, 2));
+            if let Some((audit, claim)) = audit_ref(&fact.statement) {
+                let click = super::gui_view::Click::Pick(super::gui_view::Pick::OpenAudit(audit.clone(), Some(claim.clone())));
+                out.extend(field("audit", vec![super::gui_view::hot(Style::Accent, format!("{audit}/{claim} · open the claim in Alt+U"), click)]));
+            }
             let mut from: Vec<String> = fact.from_intent.iter().map(|id| short(id)).collect();
             from.extend(fact.from_fact_ids.iter().map(|id| short(id)));
             if !from.is_empty() {

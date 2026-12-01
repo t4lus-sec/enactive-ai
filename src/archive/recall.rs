@@ -102,8 +102,8 @@ fn tail(text: &str, bytes: usize) -> String {
 fn db_path(source: &Path) -> PathBuf {
     source.with_extension("semantic.sqlite3")
 }
-fn connect(source: &Path) -> Result<Connection> {
-    let db = Connection::open(db_path(source))?;
+fn connect_file(path: &Path) -> Result<Connection> {
+    let db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(2))?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS episode_cue_vectors (
@@ -112,8 +112,36 @@ fn connect(source: &Path) -> Result<Connection> {
     )?;
     Ok(db)
 }
+#[cfg(test)]
+fn connect(source: &Path) -> Result<Connection> {
+    connect_file(&db_path(source))
+}
 fn has_episodes(db: &Connection) -> Result<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='consolidated_episodes')",[],|r|r.get(0))?)
+}
+/// Open every active episode store (base `hippocampus.semantic.sqlite3` plus
+/// the currently open job's sidecar, if open and materialized on disk) that has
+/// a `consolidated_episodes` table. Never creates missing DB files.
+fn open_episode_dbs(source: &Path) -> Result<Vec<Connection>> {
+    let mut paths = Vec::new();
+    let base = db_path(source);
+    if base.exists() {
+        paths.push(base.clone());
+    }
+    if let Some((_, sidecar)) = crate::jobs::open_job_sidecar_path()
+        && sidecar.exists()
+        && sidecar != base
+    {
+        paths.push(sidecar);
+    }
+    let mut dbs = Vec::new();
+    for path in paths {
+        let db = connect_file(&path)?;
+        if has_episodes(&db)? {
+            dbs.push(db);
+        }
+    }
+    Ok(dbs)
 }
 #[derive(Debug, Clone)]
 struct Record {
@@ -212,12 +240,21 @@ fn index_with(
 fn fingerprint(embedder: &EpisodeEmbedder) -> String {
     format!("episode-cues-v1|{}", embedder.fingerprint())
 }
-/// Called once during sleep after durable episode commit. Bounded backfill.
+/// Called once during sleep after durable episode commit. Bounded backfill for
+/// the base episode store beside `source`.
+#[allow(dead_code)]
 pub fn refresh(source: &Path, limit: usize) -> Result<usize> {
-    if !enabled() {
+    refresh_db(&db_path(source), limit)
+}
+
+/// Bounded backfill of episode cue vectors for a specific SQLite DB file (base
+/// `hippocampus.semantic.sqlite3` or an open job's sidecar). Never creates a
+/// missing file.
+pub fn refresh_db(db_file: &Path, limit: usize) -> Result<usize> {
+    if !enabled() || !db_file.exists() {
         return Ok(0);
     }
-    let mut db = connect(source)?;
+    let mut db = connect_file(db_file)?;
     // Background work with nobody waiting on it: outlast a busy writer rather
     // than give up after the 2 s that suits per-turn recall.
     db.busy_timeout(Duration::from_secs(15))?;
@@ -650,31 +687,68 @@ struct State {
     last_warning: Option<Instant>,
 }
 static STATES: OnceLock<Mutex<HashMap<PathBuf, State>>> = OnceLock::new();
-fn lookup(source: &Path, text: &str, seen: &BTreeSet<String>, settings: &Settings) -> Result<Reranked> {
+fn lookup(
+    source: &Path,
+    sidecar: Option<&Path>,
+    text: &str,
+    seen: &BTreeSet<String>,
+    settings: &Settings,
+) -> Result<Reranked> {
     let none = || Reranked { hits: Vec::new(), note: None, audit: None };
-    let mut db = connect(source)?;
-    if !has_episodes(&db)? {
+    let mut dbs: Vec<Connection> = Vec::new();
+    let base = db_path(source);
+    if base.exists() {
+        let db = connect_file(&base)?;
+        if has_episodes(&db)? {
+            dbs.push(db);
+        }
+    }
+    if let Some(sc) = sidecar
+        && sc.exists()
+        && sc != base.as_path()
+    {
+        let db = connect_file(sc)?;
+        if has_episodes(&db)? {
+            dbs.push(db);
+        }
+    }
+    if dbs.is_empty() {
         return Ok(none());
     }
     let embedder = EpisodeEmbedder::new()?;
     let fp = fingerprint(&embedder);
-    index_with(&mut db, &fp, 4, |cue| embedder.encode(cue, false))?;
-    let count: i64 = db.query_row(
-        "SELECT count(*) FROM episode_cue_vectors WHERE fingerprint=?1",
-        [&fp],
-        |r| r.get(0),
-    )?;
-    if count == 0 {
+    let mut total_vectors: i64 = 0;
+    for db in &mut dbs {
+        index_with(db, &fp, 4, |cue| embedder.encode(cue, false))?;
+        let count: i64 = db.query_row(
+            "SELECT count(*) FROM episode_cue_vectors WHERE fingerprint=?1",
+            [&fp],
+            |r| r.get(0),
+        )?;
+        total_vectors += count;
+    }
+    if total_vectors == 0 {
         return Ok(none());
     }
     let vector = embedder.encode(text, true)?;
     let floor = if settings.rerank { settings.candidate_cosine } else { settings.min_cosine };
-    let hits = rank(&db, &vector, &fp, floor, seen)?;
+    let mut hits = Vec::new();
+    for db in &dbs {
+        hits.extend(rank(db, &vector, &fp, floor, seen)?);
+    }
+    hits.sort_by(|a, b| b.cosine.total_cmp(&a.cosine).then_with(|| a.id.cmp(&b.id)));
+    hits.truncate(12);
+    for (index, hit) in hits.iter_mut().enumerate() {
+        hit.cosine_rank = index + 1;
+    }
     let mut reranked = rerank(text, hits, settings, &|state, questions| crate::knowledge::judge(state, questions));
-    if let Some(audit) = reranked.audit.take()
-        && let Err(error) = append_audit(source, &audit) {
-            reranked.note.get_or_insert(format!("audit not written: {error}"));
-        }
+    // Never write sidecar episode IDs into the shared recall audit log.
+    if sidecar.is_none()
+        && let Some(audit) = reranked.audit.take()
+        && let Err(error) = append_audit(source, &audit)
+    {
+        reranked.note.get_or_insert(format!("audit not written: {error}"));
+    }
     Ok(reranked)
 }
 fn audit_path(source: &Path) -> PathBuf {
@@ -749,17 +823,27 @@ fn validated_hits(
     hits: Vec<Hit>,
     seen: &BTreeSet<String>,
 ) -> Result<Vec<Hit>> {
-    let db = connect(memory.archive_path())?;
+    // Re-check currently active episode stores (base + open job sidecar only)
+    // so a hit from a job that just paused or closed is dropped automatically.
+    let dbs = open_episode_dbs(memory.archive_path())?;
     let mut candidates = Vec::new();
     let mut records = Vec::new();
     for mut hit in hits {
-        if seen.contains(&hit.id) || current_ids(&db, &hit.id)? != vec![hit.id.clone()] {
+        if seen.contains(&hit.id) {
             continue;
         }
-        let Some(record) = get_record(&db, &hit.id)? else {
-            continue;
-        };
-        let Some(origin) = get_record(&db, &hit.matched_episode_id)? else {
+        let mut found = None;
+        for db in &dbs {
+            if let Some(record) = get_record(db, &hit.id)? {
+                if current_ids(db, &hit.id)? == vec![hit.id.clone()]
+                    && let Some(origin) = get_record(db, &hit.matched_episode_id)?
+                {
+                    found = Some((record, origin));
+                }
+                break;
+            }
+        }
+        let Some((record, origin)) = found else {
             continue;
         };
         // Refresh summary from the live record, not the background snapshot.
@@ -824,8 +908,11 @@ pub fn start_prefetch(memory: &Hippocampus, conversation: &[Message], input: &st
         return None;
     }
     let path = memory.archive_path().to_path_buf();
+    let sidecar = crate::jobs::open_job_sidecar_path()
+        .map(|(_, p)| p)
+        .filter(|p| p.exists());
     // Nothing to recall before sleep has consolidated any episodes.
-    if !db_path(&path).exists() {
+    if !db_path(&path).exists() && sidecar.is_none() {
         return None;
     }
     let settings = match settings() {
@@ -840,10 +927,13 @@ pub fn start_prefetch(memory: &Hippocampus, conversation: &[Message], input: &st
     }
     let text = query_from(input, conversation);
     let (tx, reply) = mpsc::channel();
-    let worker = (path, text, seen.clone(), prefetch_settings(&settings));
+    let worker = (path, sidecar, text, seen.clone(), prefetch_settings(&settings));
     std::thread::spawn(move || {
-        let (path, text, seen, settings) = worker;
-        let _ = tx.send(lookup(&path, &text, &seen, &settings).map_err(|error| error.to_string()));
+        let (path, sidecar, text, seen, settings) = worker;
+        let _ = tx.send(
+            lookup(&path, sidecar.as_deref(), &text, &seen, &settings)
+                .map_err(|error| error.to_string()),
+        );
     });
     Some(Prefetch { reply, seen, started: Instant::now(), wait: settings.prefetch })
 }
@@ -900,8 +990,11 @@ pub fn poll(memory: &Hippocampus, messages: &[Message]) -> Option<String> {
     }
     let (text, anchor) = query(messages)?;
     let path = memory.archive_path().to_path_buf();
+    let sidecar = crate::jobs::open_job_sidecar_path()
+        .map(|(_, p)| p)
+        .filter(|p| p.exists());
     // Nothing to recall on an installation that has not yet consolidated episodes.
-    if !db_path(&path).exists() {
+    if !db_path(&path).exists() && sidecar.is_none() {
         return None;
     }
     let mut states = STATES.get_or_init(Default::default).lock().ok()?;
@@ -962,7 +1055,7 @@ pub fn poll(memory: &Hippocampus, messages: &[Message]) -> Option<String> {
     state.last_started = Some(started);
     state.last_query = hash.clone();
     std::thread::spawn(move || {
-        let (hits, note) = match lookup(&path, &text, &seen, &settings) {
+        let (hits, note) = match lookup(&path, sidecar.as_deref(), &text, &seen, &settings) {
             Ok(reranked) => (Ok(reranked.hits), reranked.note),
             Err(error) => (Err(error.to_string()), None),
         };
@@ -1000,19 +1093,15 @@ fn warn(state: &mut State, error: &str) {
 /// Whether a consolidated episode exists and, if so, whether its source evidence
 /// is unchanged. None = no such episode (or no episode store yet).
 pub fn check_episode(memory: &Hippocampus, id: &str) -> Result<Option<bool>> {
-    if !db_path(memory.archive_path()).exists() {
-        return Ok(None);
+    let dbs = open_episode_dbs(memory.archive_path())?;
+    for db in &dbs {
+        if let Some(record) = get_record(db, id)? {
+            return Ok(Some(
+                evidence_valid(memory, std::slice::from_ref(&record))?.contains(&record.id),
+            ));
+        }
     }
-    let db = connect(memory.archive_path())?;
-    if !has_episodes(&db)? {
-        return Ok(None);
-    }
-    let Some(record) = get_record(&db, id)? else {
-        return Ok(None);
-    };
-    Ok(Some(
-        evidence_valid(memory, std::slice::from_ref(&record))?.contains(&record.id),
-    ))
+    Ok(None)
 }
 
 pub fn tool_definitions() -> Vec<ToolDefinition> {
@@ -1050,20 +1139,24 @@ pub fn execute(memory: &Hippocampus, call: &ToolCall) -> Result<String> {
         return Err("unknown episode tool".into());
     }
     let args: Args = serde_json::from_str(&call.function.arguments)?;
-    if !db_path(memory.archive_path()).exists() {
+    let dbs = open_episode_dbs(memory.archive_path())?;
+    if dbs.is_empty() {
         return Ok(json!({"ok":false,"error":"No episode store yet"}).to_string());
     }
-    let db = connect(memory.archive_path())?;
-    if !has_episodes(&db)? {
-        return Ok(json!({"ok":false,"error":"No episode store yet"}).to_string());
+    let mut found = None;
+    for db in &dbs {
+        if let Some(record) = get_record(db, &args.id)? {
+            let current = current_ids(db, &record.id)?;
+            found = Some((record, current));
+            break;
+        }
     }
-    let Some(record) = get_record(&db, &args.id)? else {
+    let Some((record, current)) = found else {
         return Ok(json!({"ok":false,"error":"Episode not found","id":args.id}).to_string());
     };
     let evidence = check_evidence(memory, std::slice::from_ref(&record))?;
     let valid = evidence.valid.contains(&record.id);
     let when = evidence.when.get(&record.id).cloned();
-    let current = current_ids(&db, &record.id)?;
     let content = serde_json::to_string_pretty(&record.value)?;
     let total = content.chars().count();
     if args.start_char > total {

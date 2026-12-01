@@ -21,7 +21,8 @@
 //!   stopped is not made up on startup.
 
 use chrono::{
-    DateTime, Duration as ChronoDuration, Local, LocalResult, NaiveDateTime, NaiveTime, TimeZone, Timelike,
+    DateTime, Duration as ChronoDuration, Local, LocalResult, NaiveDateTime, NaiveTime, TimeZone,
+    Timelike,
 };
 use serde::{Deserialize, Serialize};
 
@@ -49,7 +50,7 @@ pub const RETRY_MINUTES: i64 = 15;
 const TICK: Duration = Duration::from_secs(30);
 
 const USAGE: &str = "usage: /sleep (sleep now), /sleep set HHMM (every day at that time, 24-hour, e.g. 0200), \
-     /sleep set off, /sleep set (what is set)";
+     /sleep set off, /sleep set (the current setting)";
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
@@ -123,7 +124,10 @@ impl SleepSchedule {
             {
                 Ok(time) => Some(time),
                 Err(error) => {
-                    crate::terminal::warn_status(&format!("[sleep] ignoring {}: {error}", path.display()));
+                    crate::terminal::warn_status(&format!(
+                        "[sleep] ignoring {}: {error}",
+                        path.display()
+                    ));
                     None
                 }
             },
@@ -133,7 +137,11 @@ impl SleepSchedule {
         Self {
             shared: Arc::new(Shared {
                 path,
-                state: Mutex::new(State { daily_at, next, ..State::default() }),
+                state: Mutex::new(State {
+                    daily_at,
+                    next,
+                    ..State::default()
+                }),
                 timer: Mutex::new(None),
             }),
         }
@@ -143,32 +151,51 @@ impl SleepSchedule {
     /// the time comes, so a prompt waiting for input lets the sleep run.
     pub fn start(&self, wake: Arc<AtomicBool>) {
         let shared = Arc::clone(&self.shared);
-        let handle = thread::Builder::new().name("sleep-schedule".into()).spawn(move || {
-            loop {
-                let wait = {
-                    let state = lock(&shared.state);
+        let handle = thread::Builder::new()
+            .name("sleep-schedule".into())
+            .spawn(move || {
+                loop {
+                    let wait = {
+                        let state = lock(&shared.state);
+                        let now = Local::now();
+                        // A held sleep's grace running out ends the pause it causes.
+                        let grace_end = state
+                            .due
+                            .as_ref()
+                            .filter(|due| due.held)
+                            .map(grace_end)
+                            .filter(|end| *end > now);
+                        let soonest = [
+                            state.next,
+                            state.retry.as_ref().map(|(at, _)| *at),
+                            grace_end,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .min();
+                        match soonest {
+                            Some(at) => (at - now).to_std().unwrap_or(Duration::ZERO).min(TICK),
+                            None => TICK,
+                        }
+                    };
+                    thread::park_timeout(wait);
+                    let mut state = lock(&shared.state);
                     let now = Local::now();
-                    // A held sleep's grace running out ends the pause it causes.
-                    let grace_end = state.due.as_ref().filter(|due| due.held).map(grace_end).filter(|end| *end > now);
-                    let soonest = [state.next, state.retry.as_ref().map(|(at, _)| *at), grace_end].into_iter().flatten().min();
-                    match soonest {
-                        Some(at) => (at - now).to_std().unwrap_or(Duration::ZERO).min(TICK),
-                        None => TICK,
+                    let fired = fire_if_due(&mut state, now);
+                    let expired = state
+                        .due
+                        .as_ref()
+                        .is_some_and(|due| due.held && now >= grace_end(due));
+                    if fired || expired {
+                        wake.store(true, Ordering::SeqCst);
                     }
-                };
-                thread::park_timeout(wait);
-                let mut state = lock(&shared.state);
-                let now = Local::now();
-                let fired = fire_if_due(&mut state, now);
-                let expired = state.due.as_ref().is_some_and(|due| due.held && now >= grace_end(due));
-                if fired || expired {
-                    wake.store(true, Ordering::SeqCst);
                 }
-            }
-        });
+            });
         match handle {
             Ok(handle) => *lock(&self.shared.timer) = Some(handle.thread().clone()),
-            Err(error) => crate::terminal::warn_status(&format!("[sleep] the daily sleep timer could not start: {error}")),
+            Err(error) => crate::terminal::warn_status(&format!(
+                "[sleep] the daily sleep timer could not start: {error}"
+            )),
         }
     }
 
@@ -189,7 +216,10 @@ impl SleepSchedule {
 
     /// A due sleep is waiting its turn (see `put_back`).
     pub fn waiting(&self) -> bool {
-        lock(&self.shared.state).due.as_ref().is_some_and(|due| due.held)
+        lock(&self.shared.state)
+            .due
+            .as_ref()
+            .is_some_and(|due| due.held)
     }
 
     /// The operator slept by hand: nothing scheduled is still owed tonight.
@@ -212,7 +242,15 @@ impl SleepSchedule {
             if state.daily_at != Some(due.daily_at) {
                 return None;
             }
-            state.retry = Some((at, DueSleep { retried: true, waiting_noted: false, held: false, ..due.clone() }));
+            state.retry = Some((
+                at,
+                DueSleep {
+                    retried: true,
+                    waiting_noted: false,
+                    held: false,
+                    ..due.clone()
+                },
+            ));
         }
         self.nudge();
         Some(at)
@@ -243,9 +281,13 @@ impl SleepSchedule {
             return Ok(self.status(&now));
         }
 
-        if matches!(argument.to_ascii_lowercase().as_str(), "off" | "none" | "clear") {
+        if matches!(
+            argument.to_ascii_lowercase().as_str(),
+            "off" | "none" | "clear"
+        ) {
             let was = lock(&self.shared.state).daily_at;
-            self.save(None).map_err(|error| format!("[sleep] could not save the schedule: {error}"))?;
+            self.save(None)
+                .map_err(|error| format!("[sleep] could not save the schedule: {error}"))?;
             *lock(&self.shared.state) = State::default();
             self.nudge();
             return Ok(match was {
@@ -255,7 +297,8 @@ impl SleepSchedule {
         }
 
         let at = parse_time(argument).map_err(|error| format!("[sleep] {error}. {USAGE}"))?;
-        self.save(Some(at)).map_err(|error| format!("[sleep] could not save the schedule: {error}"))?;
+        self.save(Some(at))
+            .map_err(|error| format!("[sleep] could not save the schedule: {error}"))?;
         let next = next_after(&now, at);
         {
             let mut state = lock(&self.shared.state);
@@ -278,16 +321,22 @@ impl SleepSchedule {
     /// The daily sleep's time, if one is set, and the schedule as `/sleep
     /// set` says it (for the overview).
     pub fn summary(&self) -> (Option<String>, String) {
-        let at = lock(&self.shared.state).daily_at.map(|at| at.format("%H:%M").to_string());
+        let at = lock(&self.shared.state)
+            .daily_at
+            .map(|at| at.format("%H:%M").to_string());
         (at, self.status(&Local::now()))
     }
 
     fn status(&self, now: &DateTime<Local>) -> String {
         let state = lock(&self.shared.state);
         let Some(at) = state.daily_at else {
-            return "[sleep] no daily sleep is set. /sleep set 0200 runs one every day at 2 am.".to_string();
+            return "[sleep] no daily sleep is set. /sleep set 0200 runs one every day at 2 am."
+                .to_string();
         };
-        let mut text = format!("[sleep] a sleep cycle runs every day at {}.", at.format("%H:%M"));
+        let mut text = format!(
+            "[sleep] a sleep cycle runs every day at {}.",
+            at.format("%H:%M")
+        );
         if let Some(due) = &state.due {
             let what = if decide(&due.at, now) == Due::Skip {
                 "it is past its grace and will be skipped"
@@ -299,7 +348,10 @@ impl SleepSchedule {
             text.push_str(&format!(" The {} sleep is due: {what}.", due.label()));
         }
         if let Some((retry, _)) = &state.retry {
-            text.push_str(&format!(" A failed one is tried again at {}.", retry.format("%H:%M")));
+            text.push_str(&format!(
+                " A failed one is tried again at {}.",
+                retry.format("%H:%M")
+            ));
         }
         if let Some(next) = state.next {
             text.push_str(&format!(" The next is {}.", describe_next(now, &next)));
@@ -323,7 +375,9 @@ impl SleepSchedule {
                 _ => Ok(()),
             };
         };
-        let text = serde_json::to_string(&Saved { daily_at: at.format("%H:%M").to_string() })?;
+        let text = serde_json::to_string(&Saved {
+            daily_at: at.format("%H:%M").to_string(),
+        })?;
         crate::util::write_atomic(path, text + "\n")
     }
 }
@@ -334,7 +388,9 @@ fn grace_end(due: &DueSleep) -> DateTime<Local> {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The timer's step: a retry or the schedule's time that has come becomes
@@ -348,7 +404,13 @@ fn fire_if_due(state: &mut State, now: DateTime<Local>) -> bool {
     }
     if let (Some(at), Some(next)) = (state.daily_at, state.next.filter(|next| now >= *next)) {
         // A newer time supersedes anything still pending from an older one.
-        state.due = Some(DueSleep { at: next, daily_at: at, retried: false, waiting_noted: false, held: false });
+        state.due = Some(DueSleep {
+            at: next,
+            daily_at: at,
+            retried: false,
+            waiting_noted: false,
+            held: false,
+        });
         state.retry = None;
         state.next = Some(next_after(&now, at));
         fired = true;
@@ -377,13 +439,21 @@ pub fn parse_time(text: &str) -> Result<NaiveTime, String> {
     };
     let bad = || format!("'{}' isn't a time", text.trim());
     let (hour, minute): (u32, u32) = match clock.split_once(':') {
-        Some((hour, minute)) if !hour.is_empty() && minute.len() == 2 => {
-            (hour.parse().map_err(|_| bad())?, minute.parse().map_err(|_| bad())?)
-        }
+        Some((hour, minute)) if !hour.is_empty() && minute.len() == 2 => (
+            hour.parse().map_err(|_| bad())?,
+            minute.parse().map_err(|_| bad())?,
+        ),
         Some(_) => return Err(bad()),
-        None if !clock.is_empty() && clock.len() <= 4 && clock.chars().all(|c| c.is_ascii_digit()) => {
+        None if !clock.is_empty()
+            && clock.len() <= 4
+            && clock.chars().all(|c| c.is_ascii_digit()) =>
+        {
             let number: u32 = clock.parse().map_err(|_| bad())?;
-            if clock.len() <= 2 { (number, 0) } else { (number / 100, number % 100) }
+            if clock.len() <= 2 {
+                (number, 0)
+            } else {
+                (number / 100, number % 100)
+            }
         }
         None => return Err(bad()),
     };
@@ -423,7 +493,10 @@ fn resolve<Tz: TimeZone>(zone: &Tz, local: NaiveDateTime) -> Option<DateTime<Tz>
             LocalResult::Ambiguous(first, second) => vec![first, second],
             LocalResult::None => Vec::new(),
         };
-        candidates.into_iter().filter(|moment| moment.with_timezone(zone).naive_local() == wanted).min()
+        candidates
+            .into_iter()
+            .filter(|moment| moment.with_timezone(zone).naive_local() == wanted)
+            .min()
     })
 }
 
@@ -463,14 +536,20 @@ mod tests {
     }
 
     fn pacific(day: u32, hour: u32, minute: u32) -> DateTime<FixedOffset> {
-        FixedOffset::west_opt(7 * 3600).unwrap().with_ymd_and_hms(2026, 10, day, hour, minute, 0).unwrap()
+        FixedOffset::west_opt(7 * 3600)
+            .unwrap()
+            .with_ymd_and_hms(2026, 10, day, hour, minute, 0)
+            .unwrap()
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "s0ma-sleep-schedule-{tag}-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -480,8 +559,16 @@ mod tests {
     fn a_late_sleep_runs_within_the_grace_and_is_skipped_after_it() {
         let due = pacific(11, 2, 0);
         assert_eq!(decide(&due, &pacific(11, 2, 0)), Due::Run);
-        assert_eq!(decide(&due, &pacific(11, 4, 59)), Due::Run, "a turn that ran on");
-        assert_eq!(decide(&due, &pacific(11, 9, 30)), Due::Skip, "a machine asleep all night");
+        assert_eq!(
+            decide(&due, &pacific(11, 4, 59)),
+            Due::Run,
+            "a turn that ran on"
+        );
+        assert_eq!(
+            decide(&due, &pacific(11, 9, 30)),
+            Due::Skip,
+            "a machine asleep all night"
+        );
     }
 
     #[test]
@@ -489,31 +576,73 @@ mod tests {
         let dir = temp_dir("roundtrip");
         let schedule = SleepSchedule::load(&dir);
         let now = Local::now();
-        assert!(schedule.command_at("", now).unwrap().contains("no daily sleep is set"));
+        assert!(
+            schedule
+                .command_at("", now)
+                .unwrap()
+                .contains("no daily sleep is set")
+        );
 
         let set = schedule.command_at("0200", now).unwrap();
         assert!(set.contains("every day at 02:00"), "{set}");
-        assert!(fs::read_to_string(dir.join(FILE)).unwrap().contains("\"02:00\""));
+        assert!(
+            fs::read_to_string(dir.join(FILE))
+                .unwrap()
+                .contains("\"02:00\"")
+        );
 
         // A restart reads it back.
         let reloaded = SleepSchedule::load(&dir);
         let shown = reloaded.command_at("", now).unwrap();
-        assert!(shown.contains("every day at 02:00") && shown.contains("The next is"), "{shown}");
+        assert!(
+            shown.contains("every day at 02:00") && shown.contains("The next is"),
+            "{shown}"
+        );
         assert!(lock(&reloaded.shared.state).next.unwrap() > now);
 
-        assert!(reloaded.command_at("tomorrow", now).unwrap_err().contains("/sleep set HHMM"));
-        assert!(reloaded.command_at("off", now).unwrap().contains("02:00 is off"));
+        assert!(
+            reloaded
+                .command_at("tomorrow", now)
+                .unwrap_err()
+                .contains("/sleep set HHMM")
+        );
+        assert!(
+            reloaded
+                .command_at("off", now)
+                .unwrap()
+                .contains("02:00 is off")
+        );
         assert!(!dir.join(FILE).exists());
-        assert!(SleepSchedule::load(&dir).command_at("", now).unwrap().contains("no daily sleep"));
-        assert!(reloaded.command_at("off", now).unwrap().contains("no daily sleep was set"));
+        assert!(
+            SleepSchedule::load(&dir)
+                .command_at("", now)
+                .unwrap()
+                .contains("no daily sleep")
+        );
+        assert!(
+            reloaded
+                .command_at("off", now)
+                .unwrap()
+                .contains("no daily sleep was set")
+        );
 
         // A damaged file is ignored, not fatal.
         fs::write(dir.join(FILE), "{not json").unwrap();
-        assert!(lock(&SleepSchedule::load(&dir).shared.state).daily_at.is_none());
+        assert!(
+            lock(&SleepSchedule::load(&dir).shared.state)
+                .daily_at
+                .is_none()
+        );
     }
 
     fn due_now(daily_at: NaiveTime) -> DueSleep {
-        DueSleep { at: Local::now(), daily_at, retried: false, waiting_noted: false, held: false }
+        DueSleep {
+            at: Local::now(),
+            daily_at,
+            retried: false,
+            waiting_noted: false,
+            held: false,
+        }
     }
 
     #[test]
@@ -522,9 +651,16 @@ mod tests {
         let now = Local::now();
         schedule.command_at("0200", now).unwrap();
         let due = due_now(at(2, 0));
-        let retry_at = schedule.retry(&due, now).expect("a first failure is retried");
+        let retry_at = schedule
+            .retry(&due, now)
+            .expect("a first failure is retried");
         assert_eq!(retry_at, now + ChronoDuration::minutes(RETRY_MINUTES));
-        assert!(schedule.command_at("", now).unwrap().contains("tried again at"));
+        assert!(
+            schedule
+                .command_at("", now)
+                .unwrap()
+                .contains("tried again at")
+        );
 
         // It comes due at its time, still counting the grace from the original.
         let mut state = lock(&schedule.shared.state);
@@ -536,7 +672,10 @@ mod tests {
         assert!(schedule.retry(&again, retry_at).is_none(), "only once");
 
         // Too late in the grace for another try: none.
-        let old = DueSleep { at: now - ChronoDuration::hours(GRACE_HOURS), ..due_now(at(2, 0)) };
+        let old = DueSleep {
+            at: now - ChronoDuration::hours(GRACE_HOURS),
+            ..due_now(at(2, 0))
+        };
         assert!(schedule.retry(&old, now).is_none());
     }
 }

@@ -341,6 +341,13 @@ struct Open {
     /// That page was the idle one: its prompt stood on the conversation's
     /// last, empty row, which is left out to match.
     lift_idle: bool,
+    /// The row of the view's body the frame's first body row shows, as last
+    /// composed.
+    shown_from: usize,
+    /// What copying a code block said, from a menu opened on the page: the
+    /// conversation stays up over the page, its footer saying it, until a
+    /// key or a click.
+    kept: Option<String>,
     /// Where the clickable parts of the frame drawn are (`tabs/gui_view.rs`), and
     /// what its footer's buttons do (a right-click's menu offers them).
     hits: Vec<gui_view::Hit>,
@@ -408,6 +415,8 @@ impl Open {
             selection: None,
             lift: 0,
             lift_idle: false,
+            shown_from: 0,
+            kept: None,
             hits: Vec::new(),
             actions: Vec::new(),
             menu: None,
@@ -992,6 +1001,73 @@ pub fn select_from_page(display: &ActiveDisplay, idle_prompt: Option<(&str, usiz
     draw(&mut open, display)
 }
 
+/// What a menu calls copying the code block under the mouse.
+const COPY_CODE: &str = "Copy code";
+
+/// The agent's conversation as `tab` shows it (`View::History`, `View::Page`),
+/// laid out now for `width`, and the fenced code in it: its rows are the
+/// tab's from here on, so a block's rows are the frame's.
+fn conversation_code(tab: &mut Open, display: &ActiveDisplay, width: usize) -> io::Result<Vec<crate::transcript::CodeBlock>> {
+    let (revision, rows, blocks) = display.conversation_code(width, tab.expanded)?;
+    let rows: Vec<Line> = rows.into_iter().map(|row| vec![(Style::Raw, row)]).collect();
+    if let Some(history) = &tab.history
+        && (history.from.1, history.from.2) == (width, tab.expanded)
+        && tab.back > 0
+    {
+        tab.back = reanchor(&history.rows, &rows, tab.back);
+    }
+    tab.history = Some(HistoryRows { from: (revision, width, tab.expanded), rows, built: Instant::now() });
+    Ok(blocks)
+}
+
+/// The text of the block that row `row` of the conversation is in.
+fn code_at(blocks: &[crate::transcript::CodeBlock], row: usize) -> Option<String> {
+    blocks.iter().find(|block| (block.first..=block.last).contains(&row)).map(|block| block.text.clone())
+}
+
+/// A right-click on the agent's page, at `at` (column, row). On a fenced code
+/// block: the conversation in `View::History`, each row where the page had
+/// it, and a menu at the mouse that copies the block as it was written
+/// (not as the page wraps it). Anywhere else on the page, nothing.
+pub fn code_menu_from_page(display: &ActiveDisplay, idle_prompt: Option<(&str, usize)>, (column, row): (u16, u16)) -> io::Result<Outcome> {
+    let mut open = lock();
+    if open.is_some() {
+        return Ok(Outcome::Stay);
+    }
+    let (columns, rows) = crossterm::terminal::size()?;
+    let top = crate::page::top_rows() as usize;
+    // The rows the conversation has on the page, as for a drag
+    // (`select_from_page`).
+    let prompt_row = idle_prompt.and_then(|(draft, cursor)| display.idle_prompt_row(draft, cursor));
+    let shown = match prompt_row {
+        Some(prompt) => (prompt as usize).saturating_sub(top),
+        None => display.page_rows(rows),
+    }
+    .clamp(1, (rows as usize).saturating_sub(top + 1).max(1));
+    let Some(pressed) = (row as usize).checked_sub(top).filter(|row| *row < shown) else {
+        return Ok(Outcome::Stay);
+    };
+    let mut tab = Open::new(View::History);
+    let blocks = conversation_code(&mut tab, display, columns as usize)?;
+    tab.lift = (rows as usize).saturating_sub(top + 1 + shown);
+    tab.lift_idle = prompt_row.is_some();
+    // Composed (not drawn) to learn which of its rows the page's first is.
+    let _ = compose(&mut tab, display, (columns, rows), Instant::now());
+    let Some(text) = code_at(&blocks, tab.shown_from + pressed) else {
+        return Ok(Outcome::Stay);
+    };
+    tab.menu = Some(gui_view::Menu {
+        row: row as usize,
+        column: column as usize,
+        items: vec![(COPY_CODE.to_string(), gui_view::Click::Copy(text))],
+        at: 0,
+        columns: columns as usize,
+    });
+    display.cover(idle_prompt)?;
+    *open = Some(tab);
+    draw(&mut open, display)
+}
+
 /// Close the tab (both panes, when two are up) without drawing anything
 /// (the caller uncovers).
 pub fn close() {
@@ -1052,6 +1128,14 @@ pub fn event(event: &Event, display: &ActiveDisplay) -> io::Result<Outcome> {
     if open.is_none() {
         return Ok(Outcome::Stay);
     }
+    // Ctrl with a press: the mouse is the terminal's, for its own selection.
+    if crate::terminal::lend_mouse(event) {
+        if let Some(tab) = open.as_mut() {
+            tab.selection = None;
+            tab.tell(crate::terminal::LENT_NOTE);
+        }
+        return draw(&mut open, display);
+    }
     let mut split = split_lock();
     // The panes' own keys: Ctrl+Shift+P one pane or two, Ctrl+1 and Ctrl+2
     // the pane that has the keyboard.
@@ -1105,8 +1189,16 @@ pub fn event(event: &Event, display: &ActiveDisplay) -> io::Result<Outcome> {
 fn finish(open: &mut MutexGuard<'static, Option<Open>>, split: &mut MutexGuard<'static, Option<Split>>, display: &ActiveDisplay, outcome: Outcome) -> io::Result<Outcome> {
     // Scrolled back down to the end: the page again.
     let outcome = match open.as_ref() {
-        // (A selection made from the page stays up until a key or a click.)
-        Some(tab) if outcome == Outcome::Stay && tab.view == View::History && tab.back == 0 && tab.selection.is_none() => {
+        // (A selection made from the page stays up until a key or a click;
+        // so do a menu opened on it, and what its copy said.)
+        Some(tab)
+            if outcome == Outcome::Stay
+                && tab.view == View::History
+                && tab.back == 0
+                && tab.selection.is_none()
+                && tab.menu.is_none()
+                && tab.kept.is_none() =>
+        {
             Outcome::Closed
         }
         _ => outcome,
@@ -1221,7 +1313,13 @@ fn pane_event(open: &mut Option<Open>, event: &Event, display: &ActiveDisplay) -
 fn gui_mouse(tab: &mut Open, mouse: &crossterm::event::MouseEvent, display: &ActiveDisplay) -> io::Result<Option<Outcome>> {
     use crossterm::event::MouseButton;
     let (row, column) = (mouse.row as usize, mouse.column as usize);
-    let rows = tab.frame.len();
+    // The rows the tab was composed for: a pane's frame is kept with the
+    // other's (`Split`), not here.
+    let rows = tab.size.1 as usize;
+    // A press or the wheel: what a copy said has been read.
+    if matches!(mouse.kind, MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
+        tab.kept = None;
+    }
     if let Some(menu) = tab.menu.as_mut() {
         let item = menu.item_at(rows, row, column);
         match mouse.kind {
@@ -1303,9 +1401,12 @@ fn gui_mouse(tab: &mut Open, mouse: &crossterm::event::MouseEvent, display: &Act
             }
             tab.selection = None;
             tab.pressed = None;
+            // The agent's conversation: its code blocks, found in it as it
+            // is now, which the frame is then composed from.
+            let size = tab.size;
+            let code = if matches!(tab.view, View::History | View::Page) { conversation_code(tab, display, size.0 as usize).ok() } else { None };
             // The footer as it is for what is selected now, after the row's
             // own buttons (composed as last drawn: a pane's size, split).
-            let size = tab.size;
             let _ = compose(tab, display, size, Instant::now());
             let mut items: Vec<(String, gui_view::Click)> = tab
                 .hits
@@ -1313,10 +1414,18 @@ fn gui_mouse(tab: &mut Open, mouse: &crossterm::event::MouseEvent, display: &Act
                 .filter(|hit| hit.row == row && matches!(hit.click, gui_view::Click::Keys(_)) && !hit.label.trim().is_empty())
                 .map(|hit| (hit.label.trim().to_string(), hit.click.clone()))
                 .collect();
-            for (name, click) in &tab.actions {
-                if !items.iter().any(|(had, _)| had == name) {
-                    items.push((name.clone(), click.clone()));
+            // Over the page (the conversation at its end, where the page had
+            // it), the footer's keys are not the page's: the block alone.
+            if !(tab.view == View::History && tab.back == 0) {
+                for (name, click) in &tab.actions {
+                    if !items.iter().any(|(had, _)| had == name) {
+                        items.push((name.clone(), click.clone()));
+                    }
                 }
+            }
+            let under = row.checked_sub(body_top()).filter(|row| *row < BODY_ROWS.load(std::sync::atomic::Ordering::Relaxed));
+            if let Some(text) = under.and_then(|row| code_at(code.as_deref().unwrap_or_default(), tab.shown_from + row)) {
+                items.insert(0, (COPY_CODE.to_string(), gui_view::Click::Copy(text)));
             }
             if !items.is_empty() {
                 tab.menu = Some(gui_view::Menu { row, column, items, at: 0, columns: tab.size.0 as usize });
@@ -1359,6 +1468,18 @@ fn do_click(tab: &mut Open, click: gui_view::Click, display: &ActiveDisplay) -> 
         gui_view::Click::Approve => key_event(tab, &KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT), display),
         gui_view::Click::Pick(pick) => {
             pick_one(tab, pick);
+            tab.dirty = true;
+            Ok(Outcome::Stay)
+        }
+        gui_view::Click::Copy(text) => {
+            let said = crate::clipboard::copy(&text);
+            let said = said.trim_start_matches("[copy] ").replacen(" via ", " copied via ", 1);
+            // Over the page, the conversation stays up to say so.
+            if tab.view == View::History && tab.back == 0 {
+                tab.kept = Some(said);
+            } else {
+                tab.tell(said);
+            }
             tab.dirty = true;
             Ok(Outcome::Stay)
         }
@@ -1525,11 +1646,13 @@ fn key_event(tab: &mut Open, key: &KeyEvent, display: &ActiveDisplay) -> io::Res
 }
 
 fn view_key(tab: &mut Open, key: &KeyEvent, display: &ActiveDisplay) -> io::Result<Outcome> {
-    // Typed over a selection made on the page: the page again, and the
-    // character in its prompt.
+    // A key: what a copy said has been read.
+    let kept = tab.kept.take().is_some();
+    // Typed over a selection made on the page (or what a copy from it
+    // said): the page again, and the character in its prompt.
     if tab.view == View::History
         && tab.back == 0
-        && tab.selection.is_some()
+        && (tab.selection.is_some() || kept)
         && let KeyCode::Char(c) = key.code
         && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
     {
@@ -1764,6 +1887,16 @@ fn stash(mut tab: Open) {
     *closed() = Some(tab);
 }
 
+/// Ctrl+B: the command the agent's turn waits on goes to the background, and
+/// the agent is free (`vm::send_to_background`). Said in the tab; the page
+/// says so too, once the call has returned.
+fn send_to_background(tab: &mut Open) {
+    match crate::vm::send_to_background() {
+        Ok(said) => tab.tell(format!("to the background: {said}")),
+        Err(why) => tab.note(why, true),
+    }
+}
+
 /// A key in a shell's tab: to the shell, all of them (switching and Shift
 /// scrolling are taken before this).
 fn shell_key(tab: &mut Open, key: &KeyEvent) -> Outcome {
@@ -1828,6 +1961,19 @@ fn shell_key(tab: &mut Open, key: &KeyEvent) -> Outcome {
         && crate::vm::terms::live(session).is_some_and(|screen| at_prompt(&screen.command))
     {
         SHELL_COMPACT.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+        return Outcome::Stay;
+    }
+    // Ctrl+B in the shell the agent's turn waits on a command in: the
+    // command to the background. In any other shell, and in one the operator
+    // has control of, the key is the shell's.
+    if ctrl
+        && !alt
+        && matches!(key.code, KeyCode::Char('b' | 'B'))
+        && let Some(name) = crate::vm::netboxes::name_of(session)
+        && crate::vm::foreground_shell().as_deref() == Some(name)
+        && !crate::vm::terms::netboxes().into_iter().any(|netbox| netbox.name == name && netbox.wheel)
+    {
+        send_to_background(tab);
         return Outcome::Stay;
     }
     // Ctrl+\ in a netbox: the operator takes the wheel, or gives it back. (Some
@@ -1948,7 +2094,7 @@ fn chat_key_text(tab: &mut Open, key: &KeyEvent, display: &ActiveDisplay, page: 
             KeyCode::Char('w' | 'W') | KeyCode::Backspace => tab.draft.delete_word_before(),
             KeyCode::Char('a' | 'A') => tab.draft.home(),
             KeyCode::Char('e' | 'E') => tab.draft.end(),
-            KeyCode::Char('b' | 'B') => tab.draft.left(),
+            KeyCode::Char('b' | 'B') => send_to_background(tab),
             KeyCode::Char('f' | 'F') => tab.draft.right(),
             KeyCode::Left => tab.draft.word_left(),
             KeyCode::Right => tab.draft.word_right(),
@@ -2352,7 +2498,7 @@ pub fn perform(action: Action) -> Result<String, String> {
         Action::Edit { request, text } => {
             let memory = memory_view::writer()?;
             crate::redact::save_edit(&crate::redact::Book::beside_archive(memory.archive_path()), request, &text)?;
-            Ok(format!("#{request}: your version is what approving would write"))
+            Ok(format!("#{request}: approving writes your version"))
         }
         Action::Overview => {
             let snapshot = crate::overview::want().map(|(snapshot, age)| (snapshot, age.as_millis() as u64));

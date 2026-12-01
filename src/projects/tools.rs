@@ -4,13 +4,14 @@
 
 use serde_json::{Value, json};
 
+use super::milestones::{self, Status as MilestoneStatus};
 use super::tree::{self, NodeKind};
 use super::{pages, summary};
 use crate::board::comments::{self, AGENT, OPERATOR, Thread};
 use crate::llm::ToolDefinition;
 use crate::types::ToolCall;
 
-pub const TOOLS: [&str; 4] = ["project_read", "comment", "comment_reply", "page_write"];
+pub const TOOLS: [&str; 5] = ["project_read", "comment", "comment_reply", "page_write", "milestone"];
 
 /// Most a read returns.
 const READ_CHARS: usize = 24_000;
@@ -60,10 +61,27 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             "Write a markdown page in a project: a folder's path writes its index.md, a path ending in .md that \
              page (made, with its folders, if new). The version it replaces is kept in \
              projects/.s0ma/history/ for the operator to see and undo. Refused while he has the page open \
-             with unsaved changes.",
+             with unsaved changes. On a project's root index.md, existing milestones are preserved and their \
+             dates are auto-populated by the harness.",
             json!({"type": "object", "additionalProperties": false, "required": ["path", "markdown"], "properties": {
                 "path": {"type": "string"},
                 "markdown": {"type": "string"}
+            }}),
+        ),
+        ToolDefinition::function(
+            "milestone",
+            "Manage milestones with auto-populated dates in a project's root index.md. The harness stamps \
+             Created, Started, and Done dates in the operator's time zone automatically. Use action='list' \
+             (project optional) to view milestones, 'add' to create one, 'start'/'done'/'block'/'reopen'/'plan' \
+             to transition status, 'due' to set or clear a target date, 'rename' to edit a title, or 'remove' \
+             to delete one. Dates accept YYYY-MM-DD, today, tomorrow, +Nd, or +Nw.",
+            json!({"type": "object", "additionalProperties": false, "required": ["action"], "properties": {
+                "action": {"type": "string", "enum": ["list", "add", "start", "done", "block", "reopen", "plan", "due", "rename", "remove"]},
+                "project": {"type": "string", "description": "Top-level project folder name (optional for list)."},
+                "id": {"type": "string", "description": "Milestone id (e.g. m1)."},
+                "title": {"type": "string", "description": "Milestone title (for add or rename)."},
+                "status": {"type": "string", "enum": ["planned", "active", "blocked", "done"], "description": "Initial status for add (default: planned)."},
+                "due": {"type": "string", "description": "Due date (YYYY-MM-DD, today, tomorrow, +7d, +2w, or 'clear' for action='due')."}
             }}),
         ),
     ]
@@ -92,6 +110,9 @@ pub fn execute(call: &ToolCall) -> Result<String, Box<dyn std::error::Error>> {
     }
     let arguments: Value = serde_json::from_str(if call.function.arguments.trim().is_empty() { "{}" } else { &call.function.arguments })?;
     let text = |key: &str| arguments.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    if call.function.name == "milestone" {
+        return Ok(milestone_tool(&arguments));
+    }
     let Some(boards) = crate::audit::boards() else { return Ok(rejected("the board store is not ready")) };
     Ok(match call.function.name.as_str() {
         "project_read" => read(&boards, &text("path")),
@@ -136,31 +157,55 @@ fn read(boards: &crate::board::BoardStore, path: &str) -> String {
     if path.is_empty() {
         let nodes = tree::list(&all_open, false);
         let mut projects: Vec<Value> = Vec::new();
-        for node in nodes.iter().filter(|n| n.depth == 0 && matches!(n.kind, NodeKind::Project | NodeKind::Folder)) {
+        for node in nodes.iter().filter(|n| {
+            n.depth == 0
+                && matches!(n.kind, NodeKind::Project | NodeKind::Folder)
+                && !super::is_blocked_rel(&n.rel)
+        }) {
             let inside: Vec<Value> = nodes
                 .iter()
                 .filter(|n| n.kind == NodeKind::Board && n.rel.starts_with(&format!("{}/", node.rel)))
                 .filter_map(|n| board_line(boards, &n.rel))
                 .collect();
-            projects.push(json!({"project": node.rel, "boards": inside}));
+            let mut entry = json!({"project": node.rel, "boards": inside});
+            if let Some(badge) = milestones::summary_badge(&node.rel) {
+                entry["milestones"] = json!(badge);
+            }
+            projects.push(entry);
         }
-        let loose: Vec<Value> = nodes.iter().filter(|n| n.depth == 0 && n.kind == NodeKind::Board).filter_map(|n| board_line(boards, &n.rel)).collect();
+        let loose: Vec<Value> = nodes
+            .iter()
+            .filter(|n| n.depth == 0 && n.kind == NodeKind::Board && !super::is_blocked_rel(&n.rel))
+            .filter_map(|n| board_line(boards, &n.rel))
+            .collect();
         let mut out = json!({"ok": true, "projects": projects});
         if !loose.is_empty() {
             out["boards_at_the_top"] = json!(loose);
         }
         return out.to_string();
     }
+    if super::is_blocked_rel(&path) || super::is_board_name_blocked(&path) {
+        return rejected(super::BLOCKED_PROJECT_ERROR);
+    }
     let Some(abs) = super::abs(&path) else { return rejected("no projects folder") };
     let board_path = if path.ends_with(".board") { path.clone() } else { format!("{path}.board") };
     if let Some(board_abs) = super::abs(&board_path).filter(|p| p.is_file()) {
+        if super::is_blocked_rel(&board_path) {
+            return rejected(super::BLOCKED_PROJECT_ERROR);
+        }
         let Some(info) = summary::board(&board_abs) else { return rejected(format!("{board_path} can't be read as a board")) };
+        if super::is_board_blocked(&info.id) || super::is_board_name_blocked(&info.name) {
+            return rejected(super::BLOCKED_PROJECT_ERROR);
+        }
         let page = summary::board_page(&board_path, &info, &[]);
         let threads = boards.threads(&info.id).unwrap_or_default();
         return json!({"ok": true, "board": board_path.trim_end_matches(".board"), "page": clipped(page), "comments": threads_json(&threads)}).to_string();
     }
     if abs.is_file() && path.ends_with(".audit") {
         let Some(info) = summary::audit(&abs) else { return rejected(format!("{path} can't be read as an audit")) };
+        if info.board.as_deref().is_some_and(super::is_board_name_blocked) || super::is_audit_blocked(&info.name) {
+            return rejected(super::BLOCKED_PROJECT_ERROR);
+        }
         return json!({"ok": true, "audit": path, "page": clipped(summary::audit_page(&path, &info))}).to_string();
     }
     if abs.is_file() {
@@ -182,9 +227,15 @@ fn read(boards: &crate::board::BoardStore, path: &str) -> String {
                 _ => json!({"page": n.rel}),
             })
             .collect();
-        return json!({"ok": true, "folder": path, "page": index, "text": clipped(text), "inside": children,
-            "comments": threads_json(&pages::threads(&index))})
-        .to_string();
+        let mut out = json!({"ok": true, "folder": path, "page": index, "text": clipped(text.clone()), "inside": children,
+            "comments": threads_json(&pages::threads(&index))});
+        if !path.contains('/') {
+            let ms = milestones::parse_markdown(&text);
+            if !ms.is_empty() {
+                out["milestones"] = json!(ms.iter().map(milestones::Milestone::to_json).collect::<Vec<_>>());
+            }
+        }
+        return out.to_string();
     }
     rejected(format!("nothing at projects/{path}"))
 }
@@ -263,15 +314,25 @@ fn comment(boards: &crate::board::BoardStore, on: &str, text: &str) -> String {
         return rejected("the comment is empty");
     }
     match target(boards, on) {
-        Ok(Target::Board { id, row }) => match boards.comment(&id, &row, None, AGENT, text) {
-            Ok(comment) => json!({"ok": true, "id": comment.id, "on": comments::said_on(&row),
-                "note": "It waits on the operator until he replies or resolves it."}).to_string(),
-            Err(error) => rejected(error.to_string()),
-        },
-        Ok(Target::Page(page)) => match pages::comment(&page, AGENT, text) {
-            Ok(comment) => json!({"ok": true, "id": comment.id, "on": page}).to_string(),
-            Err(error) => rejected(error),
-        },
+        Ok(Target::Board { id, row }) => {
+            if super::is_board_blocked(&id) {
+                return rejected(super::BLOCKED_PROJECT_ERROR);
+            }
+            match boards.comment(&id, &row, None, AGENT, text) {
+                Ok(comment) => json!({"ok": true, "id": comment.id, "on": comments::said_on(&row),
+                    "note": "It waits on the operator until he replies or resolves it."}).to_string(),
+                Err(error) => rejected(error.to_string()),
+            }
+        }
+        Ok(Target::Page(page)) => {
+            if super::is_blocked_rel(&page) {
+                return rejected(super::BLOCKED_PROJECT_ERROR);
+            }
+            match pages::comment(&page, AGENT, text) {
+                Ok(comment) => json!({"ok": true, "id": comment.id, "on": page}).to_string(),
+                Err(error) => rejected(error),
+            }
+        }
         Err(error) => rejected(error),
     }
 }
@@ -287,7 +348,9 @@ pub fn operator_comment(on: &str, text: &str) -> Result<String, String> {
         Target::Board { id, row } => boards.comment(&id, &row, None, OPERATOR, text).map(|c| format!("{} on {}", c.id, comments::said_on(&row))).map_err(|e| e.to_string()),
         Target::Page(page) => {
             let comment = pages::comment(&page, OPERATOR, text)?;
-            crate::audit::ops::needs_s0ma(format!("· a comment from the operator on projects/{page}: {text} (project_read it; comment_reply to answer)"));
+            if !super::is_blocked_rel(&page) {
+                crate::audit::ops::needs_s0ma(format!("· a comment from the operator on projects/{page}: {text} (project_read it; comment_reply to answer)"));
+            }
             Ok(format!("{} on {page}", comment.id))
         }
     }
@@ -317,6 +380,9 @@ fn reply(boards: &crate::board::BoardStore, id: &str, text: &str, resolve: bool)
     }
     match boards.comment_by_id(id) {
         Ok(Some(found)) => {
+            if super::is_board_blocked(&found.board_id) {
+                return rejected(super::BLOCKED_PROJECT_ERROR);
+            }
             let root = found.parent.clone().unwrap_or(found.id.clone());
             let root_comment = boards.comment_by_id(&root).ok().flatten();
             if resolve && root_comment.as_ref().is_some_and(|c| c.author == OPERATOR) {
@@ -334,10 +400,13 @@ fn reply(boards: &crate::board::BoardStore, id: &str, text: &str, resolve: bool)
             }
         }
         _ => {
-            if pages::page_of(id).is_none() {
+            let Some(page) = pages::page_of(id) else {
                 return rejected(format!("no comment {id}"));
+            };
+            if super::is_blocked_rel(&page) {
+                return rejected(super::BLOCKED_PROJECT_ERROR);
             }
-            let thread = pages::page_of(id).map(|page| pages::threads(&page)).unwrap_or_default();
+            let thread = pages::threads(&page);
             let root = thread.iter().find(|t| t.root.id == id || t.replies.iter().any(|r| r.id == id)).map(|t| t.root.clone());
             if resolve && root.as_ref().is_some_and(|c| c.author == OPERATOR) {
                 return rejected("only the operator resolves a thread he started: reply, and he resolves it");
@@ -361,6 +430,9 @@ fn page_write(path: &str, markdown: &str) -> String {
         Ok(_) => return rejected("a path inside projects/ is needed"),
         Err(error) => return rejected(error),
     };
+    if super::is_blocked_rel(&path) {
+        return rejected(super::BLOCKED_PROJECT_ERROR);
+    }
     if markdown.len() > MAX_PAGE_CHARS {
         return rejected(format!("at most {MAX_PAGE_CHARS} characters"));
     }
@@ -373,6 +445,14 @@ fn page_write(path: &str, markdown: &str) -> String {
     } else {
         path
     };
+    if super::is_blocked_rel(&page) {
+        return rejected(super::BLOCKED_PROJECT_ERROR);
+    }
+    let top_project = super::project_of_rel(&page).map(str::to_owned);
+    let creating_new_project = top_project
+        .as_deref()
+        .and_then(super::abs)
+        .is_some_and(|dir| !dir.exists());
     let Some(file) = super::abs(&page) else { return rejected("no projects folder") };
     // One editor at a time: the operator's unsaved edit is his.
     let shared = format!("projects/{page}");
@@ -380,7 +460,13 @@ fn page_write(path: &str, markdown: &str) -> String {
         return rejected(format!("the operator has {page} open with unsaved changes: comment on it instead, or write it later"));
     }
     let before = std::fs::read_to_string(&file).ok();
-    if before.as_deref() == Some(markdown) {
+    let is_project_root_index = page.ends_with(&format!("/{}", tree::PAGE)) && page.matches('/').count() == 1;
+    let (final_markdown, milestones_preserved) = if is_project_root_index {
+        milestones::normalize_page_write(before.as_deref(), markdown, crate::clock::today_date())
+    } else {
+        (markdown.to_string(), false)
+    };
+    if before.as_deref() == Some(final_markdown.as_str()) {
         return json!({"ok": true, "path": page, "unchanged": true}).to_string();
     }
     let mut kept = None;
@@ -401,12 +487,101 @@ fn page_write(path: &str, markdown: &str) -> String {
     {
         return rejected(error.to_string());
     }
-    if let Err(error) = crate::util::write_atomic(&file, markdown) {
+    if let Err(error) = crate::util::write_atomic(&file, &final_markdown) {
         return rejected(error.to_string());
     }
+    if creating_new_project
+        && let Some(project) = top_project
+    {
+        crate::jobs::auto_link_project(&project);
+    }
     let mut out = json!({"ok": true, "path": page, "created": before.is_none()});
+    if milestones_preserved {
+        out["milestones_preserved"] = json!(true);
+    }
     if let Some(kept) = kept {
         out["previous_kept_at"] = json!(kept);
     }
     out.to_string()
+}
+
+fn milestone_tool(arguments: &Value) -> String {
+    let text = |key: &str| arguments.get(key).and_then(Value::as_str).unwrap_or("").trim();
+    let action = text("action");
+    let project = text("project");
+    if !project.is_empty() && (super::is_blocked_rel(project) || super::is_blocked_project(project)) {
+        return rejected(super::BLOCKED_PROJECT_ERROR);
+    }
+    match action {
+        "list" => {
+            if project.is_empty() {
+                let projects: Vec<Value> = milestones::list_all(false)
+                    .into_iter()
+                    .map(|(proj, rows)| {
+                        json!({
+                            "project": proj,
+                            "milestones": rows.iter().map(milestones::Milestone::to_json).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+                json!({"ok": true, "projects": projects}).to_string()
+            } else {
+                match milestones::list(project) {
+                    Ok(rows) => json!({
+                        "ok": true,
+                        "project": project,
+                        "milestones": rows.iter().map(milestones::Milestone::to_json).collect::<Vec<_>>(),
+                    })
+                    .to_string(),
+                    Err(error) => rejected(error),
+                }
+            }
+        }
+        "add" => {
+            let status = match text("status") {
+                "" => MilestoneStatus::Planned,
+                raw => match MilestoneStatus::parse(raw) {
+                    Ok(s) => s,
+                    Err(error) => return rejected(error),
+                },
+            };
+            let due = arguments.get("due").and_then(Value::as_str);
+            match milestones::add(project, text("title"), status, due, true) {
+                Ok(item) => json!({"ok": true, "project": project, "milestone": item.to_json()}).to_string(),
+                Err(error) => rejected(error),
+            }
+        }
+        "start" | "reopen" => match milestones::set_status(project, text("id"), MilestoneStatus::Active, true) {
+            Ok(item) => json!({"ok": true, "project": project, "milestone": item.to_json()}).to_string(),
+            Err(error) => rejected(error),
+        },
+        "done" => match milestones::set_status(project, text("id"), MilestoneStatus::Done, true) {
+            Ok(item) => json!({"ok": true, "project": project, "milestone": item.to_json()}).to_string(),
+            Err(error) => rejected(error),
+        },
+        "block" => match milestones::set_status(project, text("id"), MilestoneStatus::Blocked, true) {
+            Ok(item) => json!({"ok": true, "project": project, "milestone": item.to_json()}).to_string(),
+            Err(error) => rejected(error),
+        },
+        "plan" => match milestones::set_status(project, text("id"), MilestoneStatus::Planned, true) {
+            Ok(item) => json!({"ok": true, "project": project, "milestone": item.to_json()}).to_string(),
+            Err(error) => rejected(error),
+        },
+        "due" => {
+            let due = arguments.get("due").and_then(Value::as_str);
+            match milestones::set_due(project, text("id"), due, true) {
+                Ok(item) => json!({"ok": true, "project": project, "milestone": item.to_json()}).to_string(),
+                Err(error) => rejected(error),
+            }
+        }
+        "rename" => match milestones::rename(project, text("id"), text("title"), true) {
+            Ok(item) => json!({"ok": true, "project": project, "milestone": item.to_json()}).to_string(),
+            Err(error) => rejected(error),
+        },
+        "remove" => match milestones::remove(project, text("id"), true) {
+            Ok(item) => json!({"ok": true, "project": project, "removed": item.to_json()}).to_string(),
+            Err(error) => rejected(error),
+        },
+        other => rejected(format!("unknown milestone action '{other}'")),
+    }
 }

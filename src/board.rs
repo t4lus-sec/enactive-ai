@@ -1765,14 +1765,22 @@ impl Drop for TestGuard {
 
 /// The board named, or the tool's result saying there is none.
 macro_rules! board_or_reject {
-    ($context:expr, $name:expr) => {
+    ($context:expr, $name:expr) => {{
+        if crate::projects::is_board_name_blocked(&$name) {
+            return Ok(rejected(crate::projects::BLOCKED_PROJECT_ERROR));
+        }
         match $context.store.board(&$name)? {
-            Some(board) => board,
+            Some(board) => {
+                if crate::projects::is_board_blocked(&board.id) {
+                    return Ok(rejected(crate::projects::BLOCKED_PROJECT_ERROR));
+                }
+                board
+            }
             None => {
                 return Ok(rejected(format!("no board named '{}' (see board_list)", $name)));
             }
         }
-    };
+    }};
 }
 
 /// Writes stop at a suspended or closed board; reads never do.
@@ -1827,6 +1835,9 @@ fn execute_list(context: &mut Context<'_>, call: &ToolCall, now: DateTime<Local>
 
     let mut listed = Vec::new();
     for board in context.store.boards(!args.all)? {
+        if crate::projects::is_board_blocked(&board.id) || crate::projects::is_board_name_blocked(&board.name) {
+            continue;
+        }
         let hints = context.store.unread_from_operator(&board.id)?;
         let mut entry = json!({
             "name": board.name,
@@ -1897,12 +1908,25 @@ fn execute_open(context: &mut Context<'_>, call: &ToolCall, now: DateTime<Local>
         )));
     }
 
+    if crate::projects::is_board_name_blocked(&name) {
+        return Ok(rejected(crate::projects::BLOCKED_PROJECT_ERROR));
+    }
+
     // Its file in the folder asked for (made, with a page, if new).
+    let mut newly_created_project: Option<String> = None;
     if let Some(folder) = args.folder.as_deref().map(|f| f.trim().trim_matches('/')).filter(|f| !f.is_empty()) {
         let folder = folder.strip_prefix("projects/").unwrap_or(folder);
         if folder.split('/').any(|part| part == ".." || part.starts_with('.')) {
             return Ok(rejected(format!("'{folder}' is not a folder inside projects/")));
         }
+        if crate::projects::is_blocked_rel(folder) {
+            return Ok(rejected(crate::projects::BLOCKED_PROJECT_ERROR));
+        }
+        let top = crate::projects::project_of_rel(folder).map(str::to_owned);
+        let top_missing = top
+            .as_deref()
+            .and_then(crate::projects::abs)
+            .is_some_and(|p| !p.exists());
         if let Some(dir) = crate::projects::abs(folder) {
             if !dir.is_dir() {
                 let made = std::fs::create_dir_all(&dir).and_then(|()| {
@@ -1912,12 +1936,18 @@ fn execute_open(context: &mut Context<'_>, call: &ToolCall, now: DateTime<Local>
                 if let Err(error) = made {
                     return Ok(rejected(format!("the folder could not be made: {error}")));
                 }
+                if top_missing {
+                    newly_created_project = top;
+                }
             }
             crate::projects::place_next_in(Some(dir));
         }
     }
     let opened = context.store.open_board(&name, &title, &origin, &goal, &goal_test, kind, budget);
     crate::projects::place_next_in(None);
+    if let Some(project) = newly_created_project {
+        crate::jobs::auto_link_project(&project);
+    }
     match opened? {
         Ok(board) => {
             let mut response = json!({
@@ -2899,7 +2929,11 @@ fn board_line(board: &Board, frontier: usize, hints: usize) -> String {
 type BoardLine = (String, String);
 
 fn current(store: &BoardStore) -> Result<Option<(String, Vec<BoardLine>)>> {
-    let open = store.boards(true)?;
+    let open: Vec<Board> = store
+        .boards(true)?
+        .into_iter()
+        .filter(|board| !crate::projects::is_board_blocked(&board.id) && !crate::projects::is_board_name_blocked(&board.name))
+        .collect();
     if open.is_empty() {
         return Ok(None);
     }
@@ -3050,7 +3084,8 @@ fn decided(line: String) {
 
 /// What the operator decided on proposed solutions since last asked, once.
 pub fn take_note() -> Option<String> {
-    let lines = std::mem::take(&mut *DECIDED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    let mut lines = std::mem::take(&mut *DECIDED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    lines.retain(|line| !crate::jobs::blocks_text(line));
     (!lines.is_empty()).then(|| format!("\n\n[BOARDS]\nThe operator, on proposed solutions:\n{}", lines.join("\n")))
 }
 

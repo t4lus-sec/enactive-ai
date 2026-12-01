@@ -101,6 +101,15 @@ pub struct Redacted {
     pub typed: Vec<String>,
 }
 
+/// Raw archive lines captured before a temporary redaction (job pause), so
+/// resuming can restore the exact bytes and keep every digest intact.
+#[derive(Debug, Default, Clone)]
+pub struct StashedArchive {
+    pub ids: Vec<u64>,
+    pub typed: Vec<String>,
+    pub lines: std::collections::BTreeMap<u64, String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConversationTurn {
     pub operator_event_id: u64,
@@ -282,6 +291,134 @@ impl Hippocampus {
         self.rewrite(|id, _| wanted(id).then(|| marker.to_owned()))
     }
 
+    /// Replace the content of the exact event `ids` with `marker`. Used by job
+    /// pause after the original raw lines for those ids have been persisted to
+    /// the pause vault, so no event can ever be temporarily redacted without a
+    /// saved copy on disk.
+    pub fn redact_ids(
+        &self,
+        ids: &std::collections::BTreeSet<u64>,
+        marker: &str,
+    ) -> Result<Redacted, Box<dyn std::error::Error>> {
+        if ids.is_empty() {
+            return Ok(Redacted::default());
+        }
+        self.rewrite(|id, _| ids.contains(&id).then(|| marker.to_owned()))
+    }
+
+    /// Read-only snapshot of every event whose id falls in `ranges`, skipping
+    /// lines whose content is already one of `skip_markers`. Captures the exact
+    /// raw JSONL lines so resuming can restore them byte-for-byte.
+    pub fn snapshot_ranges(
+        &self,
+        ranges: &[(u64, u64)],
+        skip_markers: &[&str],
+    ) -> Result<StashedArchive, Box<dyn std::error::Error>> {
+        if ranges.is_empty() {
+            return Ok(StashedArchive::default());
+        }
+        let _next = self.next_id.lock().map_err(|_| "archive lock poisoned")?;
+        if !self.path.exists() {
+            return Ok(StashedArchive::default());
+        }
+        let wanted = |id: u64| ranges.iter().any(|(from, through)| (*from..=*through).contains(&id));
+        let mut report = StashedArchive::default();
+        let mut lines = 0_u64;
+        for line in BufReader::new(File::open(&self.path)?).lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            lines += 1;
+            let id = leading_id(&line).or_else(|| line_id(line.as_bytes())).unwrap_or(lines);
+            if !wanted(id) {
+                continue;
+            }
+            report.ids.push(id);
+            match serde_json::from_str::<MemoryEvent>(&line) {
+                Ok(event) => {
+                    let content = match &event.event {
+                        MemoryEventKind::Operator { content } | MemoryEventKind::S0ma { content, .. } => {
+                            content.as_str()
+                        }
+                    };
+                    if skip_markers.contains(&content) {
+                        continue;
+                    }
+                    if let MemoryEventKind::Operator { content } = event.event {
+                        report.typed.push(content);
+                    }
+                    report.lines.insert(id, line);
+                }
+                Err(_) => {
+                    report.lines.insert(id, line);
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// Restore raw JSONL lines captured by `snapshot_ranges` in place, keeping
+    /// the exact line count and every other event untouched.
+    pub fn restore_lines(
+        &self,
+        originals: &std::collections::BTreeMap<u64, String>,
+    ) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
+        if originals.is_empty() {
+            return Ok(Vec::new());
+        }
+        let next = self.next_id.lock().map_err(|_| "archive lock poisoned")?;
+        if !self.path.exists() {
+            return Ok(Vec::new());
+        }
+        let mut out: Vec<u8> = Vec::new();
+        let mut lines = 0_u64;
+        let mut restored = Vec::new();
+        for line in BufReader::new(File::open(&self.path)?).lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                out.push(b'\n');
+                continue;
+            }
+            lines += 1;
+            let id = leading_id(&line).or_else(|| line_id(line.as_bytes())).unwrap_or(lines);
+            if let Some(orig) = originals.get(&id) {
+                let single = orig.trim_end_matches(['\r', '\n']);
+                if !single.contains('\n') && !single.trim().is_empty() {
+                    out.extend_from_slice(single.as_bytes());
+                    restored.push(id);
+                } else {
+                    out.extend_from_slice(line.as_bytes());
+                }
+            } else {
+                out.extend_from_slice(line.as_bytes());
+            }
+            out.push(b'\n');
+        }
+        if lines + 1 != *next {
+            return Err(format!(
+                "the restore would leave {lines} events where the archive has {}; nothing written",
+                next.saturating_sub(1)
+            )
+            .into());
+        }
+        if !restored.is_empty() {
+            let temp = self.path.with_extension("restoring");
+            {
+                let mut file = File::create(&temp)?;
+                file.write_all(&out)?;
+                file.sync_all()?;
+            }
+            fs::rename(&temp, &self.path)?;
+            if let Some(parent) = self.path.parent() {
+                let _ = File::open(parent).and_then(|dir| dir.sync_all());
+            }
+            forget_line_index(&self.path);
+        }
+        drop(next);
+        Ok(restored)
+    }
+
     /// Replace one event's content with `text`, keeping its id, timestamp and
     /// speaker, and only if it still holds what `was` hashes.
     ///
@@ -301,7 +438,7 @@ impl Hippocampus {
             None => return Err(format!("event {id} is not in the archive").into()),
             Some(event) if content_digest(&event.content) != was => {
                 return Err(format!(
-                    "event {id} is not what this was decided against any more, so nothing was written; look at \
+                    "event {id} has changed since this was decided, so nothing was written; look at \
                      it again"
                 )
                 .into())

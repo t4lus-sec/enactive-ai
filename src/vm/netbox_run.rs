@@ -13,7 +13,8 @@
 //! the shim's files. A command that sits waiting for keyboard input with no
 //! output for `QUIET_SECS` comes back early (the agent's result says so, and the
 //! rest arrives later as an event); so does one operator has not confirmed in
-//! `CONFIRM_SECS`.
+//! `CONFIRM_SECS`, and one the operator sends to the background (`release`):
+//! the wait ends, the command goes on where it is.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
@@ -82,6 +83,10 @@ pub enum Waited {
     Input(String),
     /// The operator has not answered the confirm prompt.
     StillWaiting,
+    /// The operator sent it to the background (`release`): it goes on, and
+    /// this is the end of what it had written. `started`: it is running
+    /// (not still at his prompt, waiting for his Enter).
+    Released { so_far: String, started: bool },
     TimedOut,
     /// The netbox's shell is gone (closed, or exited), and the command with it.
     Gone,
@@ -332,6 +337,10 @@ fn wait_script(typed: &Typed, early: bool, confirm_secs: u64, limit: u64) -> Str
          begin=$(date +%s)\n\
          while [ ! -f \"$f.status\" ]; do\n\
            now=$(date +%s)\n\
+           if [ -f \"$f.release\" ]; then\n\
+             rm -f \"$f.release\"; echo __RELEASED__; [ -f \"$f.started\" ] && echo started || echo waiting\n\
+             tail -c 3000 \"$f.out\" 2>/dev/null; exit 0\n\
+           fi\n\
            if [ -f \"$f.shell\" ] && ! kill -0 \"$(cat \"$f.shell\")\" 2>/dev/null && [ ! -f \"$f.status\" ]; then echo __GONE__; rm -f \"$f\".*; exit 0; fi\n\
            if [ -f \"$f.started\" ]; then\n\
              s=$(cat \"$f.started\" 2>/dev/null); s=${{s:-$now}}\n\
@@ -388,6 +397,10 @@ pub fn wait(typed: &Typed, run: Run, early: bool, confirm_secs: u64) -> Result<W
         if out.starts_with("__STILL__") {
             return Ok(Waited::StillWaiting);
         }
+        if let Some(rest) = out.strip_prefix("__RELEASED__\n") {
+            let (state, so_far) = rest.split_once('\n').unwrap_or((rest, ""));
+            return Ok(Waited::Released { so_far: clean(so_far), started: state.trim() == "started" });
+        }
         if out.starts_with("__TIMEOUT__") {
             return Ok(Waited::TimedOut);
         }
@@ -399,6 +412,19 @@ pub fn wait(typed: &Typed, run: Run, early: bool, confirm_secs: u64) -> Result<W
             None => Err(format!("the shell's answer could not be read: {}", format!("{}{}", out, ran.stderr).chars().take(200).collect::<String>())),
         };
     }
+}
+
+/// End the wait for `typed` where it is, the command going on: the operator
+/// sends it to the background. The script that waits (`wait_script`) sees
+/// the file this leaves within a moment and answers `Released`; nothing is
+/// done to the command. `false`: it had ended already.
+pub fn release(typed: &Typed, run: Run) -> Result<bool, String> {
+    let script = format!(
+        "f=\"$HOME/.s0ma-netbox/cmd/{}\"; if [ -e \"$f.cmd\" ] && [ ! -e \"$f.status\" ]; then : > \"$f.release\"; echo ASKED; else echo ENDED; fi",
+        typed.id
+    );
+    let ran = run(&as_account(typed.user.as_deref(), &script), 30)?;
+    Ok(ran.stdout.trim() == "ASKED")
 }
 
 fn parse_done(rest: &str) -> Finished {
@@ -497,6 +523,9 @@ pub fn clean(raw: &str) -> String {
                 _ => {}
             },
             '\r' if chars.peek() == Some(&'\n') => {}
+            // The last thing read: a line's end whose `\n` the shell took
+            // off, or a line about to be drawn over. It is on the screen.
+            '\r' if chars.peek().is_none() => {}
             '\r' => line.clear(),
             '\x08' => {
                 line.pop();
@@ -519,6 +548,72 @@ pub fn clean(raw: &str) -> String {
 mod tests {
     use super::*;
 
+    /// The guest's scripts run here, with a folder of their own as its home.
+    fn local(home: std::path::PathBuf) -> impl FnMut(&str, u64) -> Result<crate::share::Ran, String> {
+        move |command: &str, _secs: u64| {
+            let output = std::process::Command::new("bash")
+                .args(["-c", command])
+                .env("HOME", &home)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|error| error.to_string())?;
+            Ok(crate::share::Ran {
+                exit_code: output.status.code().map(i64::from),
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_wait_released_ends_and_the_command_goes_on() {
+        let home = std::env::temp_dir().join(format!("s0ma-release-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let dir = home.join(".s0ma-netbox/cmd");
+        std::fs::create_dir_all(&dir).unwrap();
+        let typed = Typed { id: "ab12cd34".into(), netbox: "main".into(), user: None, confirm: false, moved: None, timeout_secs: 600 };
+        // A command typed and started, some way into its output.
+        let file = |name: &str| dir.join(format!("{}.{name}", typed.id));
+        std::fs::write(file("cmd"), "make all\n").unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        std::fs::write(file("started"), format!("{now}\n")).unwrap();
+        std::fs::write(file("out"), "compiling one\r\ncompiling two\r\n").unwrap();
+
+        // The operator's key, while the call waits.
+        let presser = {
+            let (typed, home) = (typed.clone(), home.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                release(&typed, &mut local(home))
+            })
+        };
+        let began = std::time::Instant::now();
+        let waited = wait(&typed, &mut local(home.clone()), true, CONFIRM_SECS).unwrap();
+        assert_eq!(waited, Waited::Released { so_far: "compiling one\ncompiling two\n".into(), started: true });
+        assert!(began.elapsed() < std::time::Duration::from_secs(5), "{:?}", began.elapsed());
+        assert_eq!(presser.join().unwrap(), Ok(true));
+        // Nothing of the command was touched, and the request is used up: a
+        // second wait is not ended by it.
+        assert!(file("cmd").exists() && file("out").exists() && !file("release").exists());
+
+        // It ends later: whoever waits then reads all of it.
+        std::fs::write(file("out"), "compiling one\r\ncompiling two\r\ndone\r\n").unwrap();
+        std::fs::write(file("status"), "0 4200\n").unwrap();
+        let Waited::Done(done) = wait(&typed, &mut local(home.clone()), false, 12 * 3600).unwrap() else { panic!("not done") };
+        assert_eq!((done.exit_code, done.duration_ms, done.output.as_str()), (Some(0), 4200, "compiling one\ncompiling two\ndone\n"));
+        // Ended: there is nothing left to release.
+        assert_eq!(release(&typed, &mut local(home.clone())), Ok(false));
+        assert!(!file("release").exists());
+
+        // One still at the operator's prompt, not run yet, is released as such.
+        let asked = Typed { id: "ab12cd35".into(), confirm: true, ..typed.clone() };
+        std::fs::write(dir.join("ab12cd35.cmd"), "rm -rf build\n").unwrap();
+        assert_eq!(release(&asked, &mut local(home.clone())), Ok(true));
+        let waited = wait(&asked, &mut local(home.clone()), true, CONFIRM_SECS).unwrap();
+        assert_eq!(waited, Waited::Released { so_far: String::new(), started: false });
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
 
     #[test]
     fn the_terminals_record_reads_as_text() {
@@ -526,5 +621,8 @@ mod tests {
         assert_eq!(clean(raw), "hello\nred\n100%\noK\n");
         assert_eq!(clean(""), "");
         assert_eq!(clean("no newline"), "no newline\n");
+        // Read while it runs, its last `\n` taken off by the shell that read it.
+        assert_eq!(clean("one\r\ntwo\r"), "one\ntwo\n");
+        assert_eq!(clean("10%\r50%\r"), "50%\n");
     }
 }

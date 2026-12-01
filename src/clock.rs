@@ -38,7 +38,7 @@
 //! daylight saving) and saves it in `data/operator_tz`; without that,
 //! `S0MA_OPERATOR_TZ` gives it. The turn header then shows his local time
 //! beside the host's.
-use chrono::{DateTime, FixedOffset, Local, Offset, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, Local, NaiveDate, Offset, TimeZone, Timelike, Utc};
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -343,6 +343,65 @@ fn choose_zone(saved: Option<&str>, env: Option<&str>) -> (Option<OperatorZone>,
 /// his zone is set.
 pub fn operator_line<Tz: TimeZone>(at: &DateTime<Tz>) -> Option<String> {
     operator_zone().map(|operator| format!("{OPERATOR}'s local time: {}", operator.zone.describe_at(at)))
+}
+
+/// The calendar date (`NaiveDate`) at `at`, in the operator's `/tz` zone when
+/// set or else in the host's local zone.
+pub fn date_at<Tz: TimeZone>(at: &DateTime<Tz>) -> NaiveDate {
+    if let Some(operator) = operator_zone() {
+        let utc = at.with_timezone(&Utc);
+        utc.with_timezone(&operator.zone.offset_at(&utc)).date_naive()
+    } else {
+        at.with_timezone(&Local).date_naive()
+    }
+}
+
+/// Today's calendar date in the operator's zone (or host local zone).
+pub fn today_date() -> NaiveDate {
+    date_at(&now())
+}
+
+/// Today's date as `YYYY-MM-DD` in the operator's zone (or host local zone).
+#[cfg(test)]
+pub fn today() -> String {
+    today_date().format("%Y-%m-%d").to_string()
+}
+
+/// Parse an explicit `YYYY-MM-DD` date or a shortcut (`today`, `tomorrow`,
+/// `yesterday`, `+7d`, `+2w`, `-3d`) relative to `base`, returning `YYYY-MM-DD`.
+pub fn parse_date_from(spec: &str, base: NaiveDate) -> Result<String, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("empty date".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let date = match lower.as_str() {
+        "today" => base,
+        "tomorrow" => base + ChronoDuration::days(1),
+        "yesterday" => base - ChronoDuration::days(1),
+        _ if lower.starts_with(['+', '-']) && lower.ends_with(['d', 'w']) => {
+            let sign: i64 = if lower.starts_with('-') { -1 } else { 1 };
+            let (digits, multiplier) = if let Some(d) = lower[1..].strip_suffix('d') {
+                (d, 1_i64)
+            } else if let Some(w) = lower[1..].strip_suffix('w') {
+                (w, 7_i64)
+            } else {
+                return Err(format!("'{trimmed}' is not a date (use YYYY-MM-DD, today, tomorrow, +7d, or +2w)"));
+            };
+            let count: i64 = digits
+                .parse()
+                .map_err(|_| format!("'{trimmed}' is not a date (use YYYY-MM-DD, today, tomorrow, +7d, or +2w)"))?;
+            let days = count
+                .checked_mul(multiplier)
+                .and_then(|d| d.checked_mul(sign))
+                .ok_or_else(|| format!("'{trimmed}' is out of range"))?;
+            base.checked_add_signed(ChronoDuration::days(days))
+                .ok_or_else(|| format!("'{trimmed}' is out of range"))?
+        }
+        _ => NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+            .map_err(|_| format!("'{trimmed}' is not a date (use YYYY-MM-DD, today, tomorrow, +7d, or +2w)"))?,
+    };
+    Ok(date.format("%Y-%m-%d").to_string())
 }
 
 /// `/tz`: show the operator's zone; `/tz <zone>` sets it; `/tz off` turns it off.
@@ -805,5 +864,19 @@ mod tests {
         accept(&again);
         assert!(arrive(Joins::NewTurn, Who::Operator, None).rebuilt.is_some());
         reset_timeline();
+    }
+
+    #[test]
+    fn parse_date_from_handles_explicit_and_relative_dates() {
+        let base = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        assert_eq!(parse_date_from("2026-12-15", base).unwrap(), "2026-12-15");
+        assert_eq!(parse_date_from("today", base).unwrap(), "2026-11-30");
+        assert_eq!(parse_date_from("tomorrow", base).unwrap(), "2026-12-01");
+        assert_eq!(parse_date_from("yesterday", base).unwrap(), "2026-11-29");
+        assert_eq!(parse_date_from("+7d", base).unwrap(), "2026-12-07");
+        assert_eq!(parse_date_from("+2w", base).unwrap(), "2026-12-14");
+        assert_eq!(parse_date_from("-3d", base).unwrap(), "2026-11-27");
+        assert!(parse_date_from("not-a-date", base).is_err());
+        assert!(parse_date_from("2026-02-30", base).is_err());
     }
 }

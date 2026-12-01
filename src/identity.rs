@@ -99,8 +99,8 @@ impl Identity {
         if text.chars().count() > MAX_CHARS {
             crate::terminal::warn(&format!(
                 "[identity] {} is {} characters, over the {MAX_CHARS} it should fit in. \
-                 It is meant to be short enough to reread in full; consider whether what has \
-                 grown belongs in the adapter or the archive instead.",
+                 It is meant to be short enough to reread in full; consider whether the newer \
+                 parts belong in the adapter or the archive instead.",
                 path.display(),
                 text.chars().count()
             ));

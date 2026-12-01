@@ -40,6 +40,21 @@ const DECO: &str = "90";
 const BULLET: &str = "1;96";
 const LINK: &str = "4;94";
 
+/// A fenced block as it is written here, for finding one again in rendered
+/// text (`transcript/code.rs`): the style the lines of its frame begin with,
+/// the style of its code, and the frame's two ends.
+pub(crate) const FRAME_SGR: &str = "\x1b[0;90m";
+pub(crate) const CODE_SGR: &str = "\x1b[0;36m";
+pub(crate) const FRAME_TOP: &str = "┌─";
+pub(crate) const FRAME_END: &str = "└─";
+
+/// A table kept as written in a stream's output (`keeping_tables`): its
+/// lines between these two, with `TABLE_ROW` between one line and the next.
+/// Control characters, which text made safe never holds.
+const TABLE_OPEN: char = '\x02';
+const TABLE_CLOSE: char = '\x03';
+const TABLE_ROW: char = '\x1e';
+
 const MAX_MARKER: usize = 16;
 const MAX_LINK_TEXT: usize = 256;
 const MAX_LINK_URL: usize = 1024;
@@ -104,6 +119,8 @@ pub struct MarkdownStream {
     width: Option<usize>,
     /// Whether anything has been output since the stream (re)started.
     emitted: bool,
+    /// Tables are handed out as written (`keeping_tables`).
+    kept_tables: bool,
 }
 
 impl Default for MarkdownStream {
@@ -145,7 +162,17 @@ impl MarkdownStream {
             table_row: None,
             width: None,
             emitted: false,
+            kept_tables: false,
         }
+    }
+
+    /// Tables are not laid out here: each is handed out as it was written,
+    /// marked off in the output, and `lay_tables` lays them out for the
+    /// width the text is drawn at, each time it is drawn (a transcript that
+    /// is drawn again when the terminal changes size). Survives `finish`.
+    pub fn keeping_tables(mut self) -> Self {
+        self.kept_tables = true;
+        self
     }
 
     /// The terminal's width in columns, so tables can be laid out to fit.
@@ -178,9 +205,10 @@ impl MarkdownStream {
         }
         self.flush_table();
         let out = self.take_output();
-        let width = self.width;
+        let (width, kept_tables) = (self.width, self.kept_tables);
         *self = Self::with_mode(self.inline_only);
         self.width = width;
+        self.kept_tables = kept_tables;
         out
     }
 
@@ -262,7 +290,7 @@ impl MarkdownStream {
                 && next.is_whitespace();
             if closes {
                 self.fence = None;
-                self.emit_deco(DECO, &format!("{indent}└─"));
+                self.emit_deco(DECO, &format!("{indent}{FRAME_END}"));
                 if next == '\n' {
                     self.end_line();
                 } else {
@@ -308,7 +336,7 @@ impl MarkdownStream {
         // Code fence: ``` or ~~~ (optionally followed by a language)
         if count >= 3 && uniform && matches!(first, Some('`' | '~')) {
             self.fence = Some((first.unwrap(), count));
-            self.emit_deco(DECO, &format!("{indent}┌─"));
+            self.emit_deco(DECO, &format!("{indent}{FRAME_TOP}"));
             if next == '\n' {
                 self.end_line();
             } else {
@@ -597,125 +625,38 @@ impl MarkdownStream {
             return;
         }
         let lines = std::mem::take(&mut self.table);
-
-        let mut rows: Vec<Vec<String>> = Vec::new();
-        let mut aligns: Vec<Align> = Vec::new();
-        let mut header_rows = 0;
-        for line in &lines {
-            let cells = split_row(line);
-            if header_rows == 0 && !rows.is_empty() && is_separator(&cells) {
-                header_rows = rows.len();
-                aligns = cells.iter().map(|c| alignment(c)).collect();
-                continue;
-            }
-            rows.push(cells);
-        }
-
-        // Without a |---| separator this isn't really a table: show it raw.
-        if header_rows == 0 {
-            for line in &lines {
-                let mut plain = Self::inline_only();
-                let text = plain.push(line.trim_start()) + &plain.finish();
-                self.out.push_str(&text);
+        // A table that opens the reply starts on its own line, clear of the
+        // "the agent>" prefix the caller writes in front of the first output.
+        let opens = !self.emitted && self.out.is_empty();
+        // Handed out as written, for whoever draws it to lay out
+        // (`lay_tables`).
+        if self.kept_tables && is_table(&lines) {
+            if opens {
                 self.out.push('\n');
             }
+            self.out.push(TABLE_OPEN);
+            self.out.push_str(&lines.join(&TABLE_ROW.to_string()));
+            self.out.push(TABLE_CLOSE);
             self.current_style.clear();
             return;
         }
-
-        let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
-        let rendered: Vec<Vec<String>> = rows
-            .iter()
-            .enumerate()
-            .map(|(i, row)| {
-                (0..columns)
-                    .map(|col| {
-                        let text = row.get(col).map(String::as_str).unwrap_or("");
-                        let mut cell = Self::inline_only();
-                        if i < header_rows {
-                            cell.line_kind = LineKind::Heading(2);
-                        }
-                        cell.push(text) + &cell.finish()
-                    })
-                    .collect()
-            })
-            .collect();
-
-        let mut natural = vec![0usize; columns];
-        let mut longest_word = vec![0usize; columns];
-        for row in &rendered {
-            for (col, cell) in row.iter().enumerate() {
-                natural[col] = natural[col].max(visible_width(cell));
-                longest_word[col] = longest_word[col].max(widest_word(cell));
-            }
-        }
-        // Each column's least comfortable width: its longest word.
-        let minimum: Vec<usize> = natural
-            .iter()
-            .zip(&longest_word)
-            .map(|(&natural, &word)| natural.min(word.clamp(MIN_COLUMN, MAX_UNBROKEN_WORD)))
-            .collect();
-
-        // A table that opens the reply starts on its own line, clear of the
-        // "the agent>" prefix the caller writes in front of the first output.
-        let mut out = String::new();
-        if !self.emitted && self.out.is_empty() {
-            out.push('\n');
-        }
-
-        // The last column stays free: a line that exactly fills the terminal
-        // makes some terminals wrap early.
-        let limit = self.width.map(|columns| columns.saturating_sub(1));
-        let widths = match limit {
-            None => natural,
-            Some(limit) => match fit_columns(&natural, &minimum, limit) {
-                Some(widths) => widths,
-                None => {
-                    out.push_str(&records(&rendered, header_rows, limit));
-                    self.out.push_str(&out);
-                    self.current_style.clear();
-                    return;
+        match lay_table(&lines, self.width) {
+            Some(table) => {
+                if opens {
+                    self.out.push('\n');
                 }
-            },
-        };
-
-        let border = |left: &str, mid: &str, right: &str| -> String {
-            let segments: Vec<String> = widths.iter().map(|w| "─".repeat(w + 2)).collect();
-            format!("\x1b[0;{DECO}m{left}{}{right}{RESET}\n", segments.join(mid))
-        };
-
-        out.push_str(&border("┌", "┬", "┐"));
-        for (i, row) in rendered.iter().enumerate() {
-            // Each cell wrapped to its column; the row is as tall as its
-            // tallest cell.
-            let cells: Vec<Vec<String>> =
-                row.iter().enumerate().map(|(col, cell)| wrap_styled(cell, widths[col])).collect();
-            let height = cells.iter().map(Vec::len).max().unwrap_or(1).max(1);
-            for line in 0..height {
-                out.push_str(&format!("\x1b[0;{DECO}m│{RESET}"));
-                for (col, lines) in cells.iter().enumerate() {
-                    let cell = lines.get(line).map(String::as_str).unwrap_or("");
-                    let pad = widths[col].saturating_sub(visible_width(cell));
-                    let (left, right) = match aligns.get(col).copied().unwrap_or(Align::Left) {
-                        Align::Left => (0, pad),
-                        Align::Right => (pad, 0),
-                        Align::Center => (pad / 2, pad - pad / 2),
-                    };
-                    out.push_str(&format!(
-                        " {}{cell}{RESET}{} \x1b[0;{DECO}m│{RESET}",
-                        " ".repeat(left),
-                        " ".repeat(right)
-                    ));
-                }
-                out.push('\n');
+                self.out.push_str(&table);
             }
-            if i + 1 == header_rows && rendered.len() > header_rows {
-                out.push_str(&border("├", "┼", "┤"));
+            // Without a |---| separator this isn't really a table: show it raw.
+            None => {
+                for line in &lines {
+                    let mut plain = Self::inline_only();
+                    let text = plain.push(line.trim_start()) + &plain.finish();
+                    self.out.push_str(&text);
+                    self.out.push('\n');
+                }
             }
         }
-        out.push_str(&border("└", "┴", "┘"));
-
-        self.out.push_str(&out);
         self.current_style.clear();
     }
 
@@ -780,6 +721,142 @@ impl MarkdownStream {
 // Helpers
 // ----------------------------------------------------------------------
 
+/// A table's lines as written, parsed: its rows' cells (the `|---|` line
+/// left out), how many of them are the header's, and the columns' alignment.
+/// No separator line: no header rows, and not a table.
+fn table_rows(lines: &[String]) -> (Vec<Vec<String>>, usize, Vec<Align>) {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut aligns: Vec<Align> = Vec::new();
+    let mut header_rows = 0;
+    for line in lines {
+        let cells = split_row(line);
+        if header_rows == 0 && !rows.is_empty() && is_separator(&cells) {
+            header_rows = rows.len();
+            aligns = cells.iter().map(|c| alignment(c)).collect();
+            continue;
+        }
+        rows.push(cells);
+    }
+    (rows, header_rows, aligns)
+}
+
+fn is_table(lines: &[String]) -> bool {
+    table_rows(lines).1 > 0
+}
+
+/// A table's lines as written (`| a | b |`, its `|---|` line among them)
+/// laid out to fit `width` columns (`None`: at its natural width), every
+/// line of it ended. `None` when the lines are not a table.
+fn lay_table(lines: &[String], width: Option<usize>) -> Option<String> {
+    let (rows, header_rows, aligns) = table_rows(lines);
+    if header_rows == 0 {
+        return None;
+    }
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let rendered: Vec<Vec<String>> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            (0..columns)
+                .map(|col| {
+                    let text = row.get(col).map(String::as_str).unwrap_or("");
+                    let mut cell = MarkdownStream::inline_only();
+                    if i < header_rows {
+                        cell.line_kind = LineKind::Heading(2);
+                    }
+                    cell.push(text) + &cell.finish()
+                })
+                .collect()
+        })
+        .collect();
+
+    let mut natural = vec![0usize; columns];
+    let mut longest_word = vec![0usize; columns];
+    for row in &rendered {
+        for (col, cell) in row.iter().enumerate() {
+            natural[col] = natural[col].max(visible_width(cell));
+            longest_word[col] = longest_word[col].max(widest_word(cell));
+        }
+    }
+    // Each column's least comfortable width: its longest word.
+    let minimum: Vec<usize> = natural
+        .iter()
+        .zip(&longest_word)
+        .map(|(&natural, &word)| natural.min(word.clamp(MIN_COLUMN, MAX_UNBROKEN_WORD)))
+        .collect();
+
+    // The last column stays free: a line that exactly fills the terminal
+    // makes some terminals wrap early.
+    let limit = width.map(|columns| columns.saturating_sub(1));
+    let widths = match limit {
+        None => natural,
+        Some(limit) => match fit_columns(&natural, &minimum, limit) {
+            Some(widths) => widths,
+            None => return Some(records(&rendered, header_rows, limit)),
+        },
+    };
+
+    let border = |left: &str, mid: &str, right: &str| -> String {
+        let segments: Vec<String> = widths.iter().map(|w| "─".repeat(w + 2)).collect();
+        format!("\x1b[0;{DECO}m{left}{}{right}{RESET}\n", segments.join(mid))
+    };
+
+    let mut out = border("┌", "┬", "┐");
+    for (i, row) in rendered.iter().enumerate() {
+        // Each cell wrapped to its column; the row is as tall as its
+        // tallest cell.
+        let cells: Vec<Vec<String>> = row.iter().enumerate().map(|(col, cell)| wrap_styled(cell, widths[col])).collect();
+        let height = cells.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        for line in 0..height {
+            out.push_str(&format!("\x1b[0;{DECO}m│{RESET}"));
+            for (col, lines) in cells.iter().enumerate() {
+                let cell = lines.get(line).map(String::as_str).unwrap_or("");
+                let pad = widths[col].saturating_sub(visible_width(cell));
+                let (left, right) = match aligns.get(col).copied().unwrap_or(Align::Left) {
+                    Align::Left => (0, pad),
+                    Align::Right => (pad, 0),
+                    Align::Center => (pad / 2, pad - pad / 2),
+                };
+                out.push_str(&format!(" {}{cell}{RESET}{} \x1b[0;{DECO}m│{RESET}", " ".repeat(left), " ".repeat(right)));
+            }
+            out.push('\n');
+        }
+        if i + 1 == header_rows && rendered.len() > header_rows {
+            out.push_str(&border("├", "┼", "┤"));
+        }
+    }
+    out.push_str(&border("└", "┴", "┘"));
+    Some(out)
+}
+
+/// `text` (a stream's output, its tables kept: `MarkdownStream::keeping_tables`)
+/// with each table laid out to fit `width` columns. Whoever draws the text
+/// calls this each time it is drawn, so a table always fits the width it is
+/// shown at.
+pub fn lay_tables(text: &str, width: Option<usize>) -> std::borrow::Cow<'_, str> {
+    if !text.contains(TABLE_OPEN) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() * 2);
+    let mut rest = text;
+    while let Some(start) = rest.find(TABLE_OPEN) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + TABLE_OPEN.len_utf8()..];
+        let (table, tail) = match after.find(TABLE_CLOSE) {
+            Some(end) => (&after[..end], &after[end + TABLE_CLOSE.len_utf8()..]),
+            None => (after, ""),
+        };
+        let lines: Vec<String> = table.split(TABLE_ROW).map(str::to_string).collect();
+        match lay_table(&lines, width.filter(|width| *width > 0)) {
+            Some(table) => out.push_str(&table),
+            None => out.push_str(&lines.join("\n")),
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
 #[derive(Clone, Copy)]
 enum Align {
     Left,
@@ -834,49 +911,86 @@ fn alignment(cell: &str) -> Align {
     }
 }
 
-/// Column widths for a table no wider than `limit`. Natural widths when they
-/// fit. Otherwise each column keeps at least its `minimum` (its longest word)
-/// and the rest of the room is shared out under a common cap, so the widest
-/// columns give way first and narrow ones stay whole. `None` when even the
-/// minimums do not fit: the table is better shown as records.
+/// Column widths for a table that must fit in `limit` terminal columns.
+/// One that fits as written keeps its natural widths. One that does not is
+/// made as short as the width allows: every column gets what its longest
+/// cell needs to take the same number of lines (never less than its
+/// `minimum`, its longest word), and what is left over goes where it saves
+/// a line, the column taking the most lines first; so a column of long text
+/// gets the room, and a short one that would wrap for nothing stays whole.
+/// `None` when even the minimums do not fit: the table is better shown as
+/// records.
 fn fit_columns(natural: &[usize], minimum: &[usize], limit: usize) -> Option<Vec<usize>> {
     // "│" plus " cell │" for each column.
     let budget = limit.checked_sub(1 + 3 * natural.len())?;
     if natural.iter().sum::<usize>() <= budget {
         return Some(natural.to_vec());
     }
-    let capped = |cap: usize| -> usize {
-        natural.iter().zip(minimum).map(|(&want, &least)| cap.clamp(least, want.max(least))).sum()
+    // The widths at which no cell takes more than `lines` lines (about: a
+    // line breaks at words).
+    let for_lines = |lines: usize| -> Vec<usize> {
+        natural.iter().zip(minimum).map(|(&want, &least)| want.div_ceil(lines).clamp(least.min(want), want)).collect()
     };
-    if capped(0) > budget {
+    let tallest = natural.iter().copied().max().unwrap_or(1).max(1);
+    if for_lines(tallest).iter().sum::<usize>() > budget {
         return None;
     }
-    // The largest cap that fits.
-    let (mut low, mut high) = (0, natural.iter().copied().max().unwrap_or(0));
+    // The fewest lines that fit.
+    let (mut low, mut high) = (1, tallest);
     while low < high {
-        let mid = (low + high).div_ceil(2);
-        if capped(mid) <= budget { low = mid } else { high = mid - 1 }
+        let mid = (low + high) / 2;
+        if for_lines(mid).iter().sum::<usize>() <= budget { high = mid } else { low = mid + 1 }
     }
-    let mut widths: Vec<usize> =
-        natural.iter().zip(minimum).map(|(&want, &least)| low.clamp(least, want.max(least))).collect();
-    // Fewer columns are held at the cap than there are spare characters'
-    // worth of a one-higher cap, so one each never overshoots.
+    let mut widths = for_lines(low);
     let mut spare = budget - widths.iter().sum::<usize>();
-    for (width, &want) in widths.iter_mut().zip(natural) {
-        if spare == 0 {
+    // What is left over, where it saves a line: the tallest column first,
+    // then the one it costs least.
+    loop {
+        let saving = (0..widths.len())
+            .filter_map(|column| {
+                let lines = natural[column].div_ceil(widths[column].max(1));
+                if lines <= 1 {
+                    return None;
+                }
+                let more = natural[column].div_ceil(lines - 1).saturating_sub(widths[column]);
+                (more > 0 && more <= spare).then_some((lines, std::cmp::Reverse(more), column))
+            })
+            .max();
+        let Some((_, std::cmp::Reverse(more), column)) = saving else { break };
+        widths[column] += more;
+        spare -= more;
+    }
+    // The rest to the columns still wrapping, the tallest first: a little
+    // more room breaks its lines at better places.
+    while spare > 0 {
+        let Some(column) = (0..widths.len()).filter(|&column| widths[column] < natural[column]).max_by_key(|&column| natural[column] * 1000 / widths[column].max(1)) else {
             break;
-        }
-        if want > *width {
-            *width += 1;
-            spare -= 1;
-        }
+        };
+        widths[column] += 1;
+        spare -= 1;
     }
     Some(widths)
 }
 
-/// The widest run of non-space characters, ignoring styling.
+/// A character a long word may be broken after, when it has to be broken:
+/// a name with hyphens, a path. (Not a dot or a comma: a number stays whole.)
+fn breaks_after(c: char) -> bool {
+    matches!(c, '-' | '/' | '_')
+}
+
+/// The widest a column must be for its words, ignoring styling: its widest
+/// word, or for a word too long to keep whole (`MAX_UNBROKEN_WORD`), the
+/// widest piece it breaks into (`breaks_after`).
 fn widest_word(s: &str) -> usize {
-    let (mut widest, mut current) = (0, 0);
+    let mut widest = 0;
+    // The word in progress, and its piece in progress; the word's widest
+    // piece before that.
+    let (mut word, mut piece, mut widest_piece) = (0, 0, 0);
+    let mut end_word = |word: &mut usize, piece: &mut usize, widest_piece: &mut usize| {
+        let needs = if *word > MAX_UNBROKEN_WORD { (*widest_piece).max(*piece) } else { *word };
+        widest = widest.max(needs);
+        (*word, *piece, *widest_piece) = (0, 0, 0);
+    };
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
         match c {
@@ -887,13 +1001,19 @@ fn widest_word(s: &str) -> usize {
                     }
                 }
             }
-            ' ' => current = 0,
+            ' ' => end_word(&mut word, &mut piece, &mut widest_piece),
             c => {
-                current += UnicodeWidthChar::width(c).unwrap_or(0);
-                widest = widest.max(current);
+                let width = UnicodeWidthChar::width(c).unwrap_or(0);
+                word += width;
+                piece += width;
+                if breaks_after(c) {
+                    widest_piece = widest_piece.max(piece);
+                    piece = 0;
+                }
             }
         }
     }
+    end_word(&mut word, &mut piece, &mut widest_piece);
     widest
 }
 
@@ -1077,14 +1197,56 @@ impl StyledWrap {
 
     fn char(&mut self, c: char) {
         let width = UnicodeWidthChar::width(c).unwrap_or(0);
-        // A word as wide as the line is broken where it fills it.
+        // A word as wide as the line is broken: after a character it reads
+        // well broken at (`breaks_after`), when it has one; else where it
+        // fills the line.
         let room = self.width.saturating_sub(if self.fresh { self.line_width } else { self.hang_width }).max(1);
         if self.word_width > 0 && self.word_width + width > room {
-            self.place();
+            match self.last_break() {
+                Some((at, head_width, style)) => {
+                    let tail = self.word.split_off(at);
+                    let tail_width = self.word_width - head_width;
+                    self.word_width = head_width;
+                    self.place();
+                    self.word_style = style;
+                    self.word = tail;
+                    self.word_width = tail_width;
+                }
+                None => self.place(),
+            }
         }
         self.begin_word();
         self.word.push(c);
         self.word_width += width;
+    }
+
+    /// Where the word in progress may be broken, nearest its end: the byte
+    /// after a `breaks_after` character with more of the word after it, the
+    /// width of what stands before, and the style in force there.
+    fn last_break(&self) -> Option<(usize, usize, String)> {
+        let mut found = None;
+        let mut style = self.word_style.clone();
+        let mut width = 0;
+        let mut chars = self.word.char_indices();
+        while let Some((at, c)) = chars.next() {
+            if c == '\x1b' {
+                let mut end = at + 1;
+                for (index, c) in chars.by_ref() {
+                    end = index + c.len_utf8();
+                    if c == 'm' {
+                        break;
+                    }
+                }
+                style = self.word[at..end].to_string();
+                continue;
+            }
+            width += UnicodeWidthChar::width(c).unwrap_or(0);
+            let after = at + c.len_utf8();
+            if breaks_after(c) && after < self.word.len() {
+                found = Some((after, width, style.clone()));
+            }
+        }
+        found
     }
 
     fn space(&mut self) {
@@ -1191,6 +1353,107 @@ mod tests {
             // Every character on the second line is drawn in plain body style.
             let second = &raw[raw.find('\n').unwrap()..];
             assert!(!second.contains(";3m"), "italic leaked: {second:?}");
+        }
+    }
+
+    const WIDE: &str = "| Engine | Model | Quant | Prefill (tok/s) | Decode (tok/s) | Context | Notes |\n\
+|---|---|---|---:|---:|---:|---|\n\
+| ds41d | DeepSeek-V4.1-Flash-1017 | EXL3 2.7 bpw | 3012 | 101.4 | 262144 | experts on GPU, the rest paged from NVMe; steady over a long window |\n\
+| vLLM | qwen38-nvfp4 | NVFP4 | 2200 | 64.0 | 131072 | baseline; falls off past 90k tokens |\n";
+
+    fn table_at(width: usize) -> Vec<String> {
+        let lines: Vec<String> = WIDE.lines().map(str::to_string).collect();
+        strip(&lay_table(&lines, Some(width)).expect("a table")).lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_table_fits_the_width_it_is_laid_out_for_as_a_table() {
+        for width in [190, 130, 100, 88, 80] {
+            let rows = table_at(width);
+            assert!(rows[0].starts_with('┌') && rows.last().unwrap().starts_with('└'), "{width}: {rows:#?}");
+            for row in &rows {
+                assert!(visible_width(row) < width, "{width}: {row:?}");
+                // Every row is the table's: its borders line up.
+                assert_eq!(visible_width(row), visible_width(&rows[0]), "{width}: {rows:#?}");
+            }
+        }
+        // As written, when there is room.
+        assert_eq!(table_at(190).len(), 6);
+        // Too narrow for its columns: each row as a record, still in the width.
+        let records = table_at(50);
+        assert!(records.iter().any(|row| row.starts_with("Engine: ds41d")), "{records:#?}");
+        assert!(records.iter().all(|row| visible_width(row) < 50), "{records:#?}");
+    }
+
+    #[test]
+    fn a_narrow_table_gives_its_room_to_the_long_text() {
+        let rows = table_at(88);
+        // The notes take the room, so no row runs to many lines; the numbers
+        // stay whole, and the long name breaks at its hyphens.
+        assert!(rows.len() <= 14, "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("│ DeepSeek- ") || row.contains("│ DeepSeek-V4.1- ")), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains(" 262144 │")) && rows.iter().any(|row| row.contains(" 101.4 │")), "{rows:#?}");
+        // A short column that would wrap for nothing is whole when the
+        // width is there to give.
+        let widths = fit_columns(&[4, 11, 80], &[4, 8, 12], 70).unwrap();
+        assert_eq!(widths[..2], [4, 11], "{widths:?}");
+        assert_eq!(widths.iter().sum::<usize>(), 70 - 1 - 9);
+        assert_eq!(fit_columns(&[4, 11, 80], &[4, 8, 12], 30), None);
+        assert_eq!(fit_columns(&[4, 11, 20], &[4, 8, 12], 70), Some(vec![4, 11, 20]));
+    }
+
+    #[test]
+    fn a_kept_table_is_laid_out_where_it_is_drawn() {
+        let markdown = format!("Before.\n\n{WIDE}\nAfter `it`.\n");
+        for chunk in [1, 5, usize::MAX] {
+            // Kept: the stream's output has the table as written, marked off.
+            let mut kept = MarkdownStream::new().keeping_tables();
+            let mut inline = MarkdownStream::new();
+            inline.set_width(Some(90));
+            let (mut held, mut laid) = (String::new(), String::new());
+            let chars: Vec<char> = markdown.chars().collect();
+            for piece in chars.chunks(chunk.min(chars.len())) {
+                let piece: String = piece.iter().collect();
+                held.push_str(&kept.push(&piece));
+                laid.push_str(&inline.push(&piece));
+            }
+            held.push_str(&kept.finish());
+            laid.push_str(&inline.finish());
+            assert!(!held.contains('┌') && held.contains(TABLE_OPEN) && held.contains("| vLLM |"), "{held:?}");
+            // Laid out for a width, it is what the stream would have written
+            // for that width; for another, it fits that one.
+            assert_eq!(strip(&lay_tables(&held, Some(90))), strip(&laid));
+            let narrow = strip(&lay_tables(&held, Some(84)));
+            assert!(narrow.lines().all(|row| visible_width(row) < 84) && narrow.contains('┬'), "{narrow}");
+            assert!(narrow.starts_with("Before.\n\n┌") && narrow.ends_with("┘\n\nAfter it.\n"), "{narrow:?}");
+        }
+        // Text with no table in it is given back as it is.
+        assert!(matches!(lay_tables("plain | text", Some(40)), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_long_word_breaks_where_it_reads_well() {
+        let lines: Vec<String> = wrap_styled("see src/tabs/projects_tree.rs for it", 12).iter().map(|line| strip(line)).collect();
+        assert_eq!(lines, ["see", "src/tabs/", "projects_", "tree.rs for", "it"]);
+        // Nothing to break at: where it fills the line.
+        let lines: Vec<String> = wrap_styled("abcdefghijklmnopqrstuvwxyz", 10).iter().map(|line| strip(line)).collect();
+        assert_eq!(lines, ["abcdefghij", "klmnopqrst", "uvwxyz"]);
+        // A word too long to keep whole needs its widest piece; a shorter one, itself.
+        assert_eq!(widest_word("DeepSeek-V4.1-Flash-1017 and more"), 9);
+        assert_eq!(widest_word("DeepSeek-V4.1-Flash-1017 and qwen38-nvfp4"), 12);
+        assert_eq!(widest_word("262144 (tok/s)"), 7);
+    }
+
+    #[test]
+    fn a_fenced_block_is_written_as_its_constants_say() {
+        assert_eq!(FRAME_SGR, format!("\x1b[0;{DECO}m"));
+        assert_eq!(CODE_SGR, format!("\x1b[0;{CODE}m"));
+        for chunk in [1, 3, usize::MAX] {
+            let (raw, text) = render("```sh\nls -l\n```\n", chunk);
+            assert_eq!(text, "┌─ sh\nls -l\n└─\n");
+            assert!(raw.contains(&format!("{FRAME_SGR}{FRAME_TOP}")), "{raw:?}");
+            assert!(raw.contains(&format!("{CODE_SGR}l")), "{raw:?}");
+            assert!(raw.contains(&format!("{FRAME_SGR}{FRAME_END}")), "{raw:?}");
         }
     }
 }

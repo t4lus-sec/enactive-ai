@@ -300,6 +300,111 @@ fn connect(path: &Path) -> Result<Connection> {
 /// that needs to be sure checks separately rather than dropping the file.
 ///
 /// Vacuumed afterwards, for the reason given on `archive::forget_events`.
+/// Saved semantic index rows for events temporarily redacted while a job is
+/// paused, so resuming restores vectors without re-embedding when the embedder
+/// fingerprint and layout still match.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct StashedSemantic {
+    pub fingerprint: String,
+    pub layout: String,
+    pub events: Vec<(i64, String, i64)>,
+    pub chunks: Vec<(i64, i64, i64, i64, String)>,
+    pub vectors: Vec<(i64, i64, Vec<u8>)>,
+}
+
+/// Read-only snapshot of the semantic index rows for `ids`, before `forget`.
+pub(super) fn stash(source: &Path, ids: &[u64]) -> Result<Option<StashedSemantic>> {
+    let path = source.with_extension("semantic.sqlite3");
+    if !path.exists() || ids.is_empty() {
+        return Ok(None);
+    }
+    let db = connect(&path)?;
+    let fingerprint: Option<String> = db
+        .query_row("SELECT value FROM metadata WHERE key='fingerprint'", [], |r| r.get(0))
+        .optional()?;
+    let layout: Option<String> = db
+        .query_row("SELECT value FROM metadata WHERE key='layout'", [], |r| r.get(0))
+        .optional()?;
+    let (Some(fingerprint), Some(layout)) = (fingerprint, layout) else {
+        return Ok(None);
+    };
+    let mut events = Vec::new();
+    let mut chunks = Vec::new();
+    let mut vectors = Vec::new();
+    {
+        let mut ev_stmt = db.prepare("SELECT id, digest, epoch FROM events WHERE id=?1")?;
+        let mut ch_stmt = db.prepare(
+            "SELECT event_id, ordinal, start_byte, end_byte, text FROM chunks WHERE event_id=?1 ORDER BY ordinal",
+        )?;
+        let mut vec_stmt = db.prepare(
+            "SELECT event_id, ordinal, vector FROM chunk_vectors WHERE event_id=?1 ORDER BY ordinal",
+        )?;
+        for id in ids {
+            let id = i64::try_from(*id).unwrap_or(i64::MAX);
+            if let Some(row) = ev_stmt
+                .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()?
+            {
+                events.push(row);
+                for chunk in ch_stmt.query_map([id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })? {
+                    chunks.push(chunk?);
+                }
+                for vec_row in vec_stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
+                    vectors.push(vec_row?);
+                }
+            }
+        }
+    }
+    if events.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(StashedSemantic { fingerprint, layout, events, chunks, vectors }))
+}
+
+/// Restore semantic rows captured by `stash` if the DB still uses the same
+/// embedder fingerprint and layout; otherwise leave them for the background
+/// indexer to re-embed cleanly.
+pub(super) fn restore(source: &Path, stashed: &StashedSemantic) -> Result<usize> {
+    let path = source.with_extension("semantic.sqlite3");
+    if !path.exists() || stashed.events.is_empty() {
+        return Ok(0);
+    }
+    let mut db = connect(&path)?;
+    let fingerprint: Option<String> = db
+        .query_row("SELECT value FROM metadata WHERE key='fingerprint'", [], |r| r.get(0))
+        .optional()?;
+    let layout: Option<String> = db
+        .query_row("SELECT value FROM metadata WHERE key='layout'", [], |r| r.get(0))
+        .optional()?;
+    if fingerprint.as_deref() != Some(stashed.fingerprint.as_str())
+        || layout.as_deref() != Some(stashed.layout.as_str())
+    {
+        return Ok(0);
+    }
+    let tx = db.transaction()?;
+    for (id, digest, epoch) in &stashed.events {
+        tx.execute("DELETE FROM pending WHERE id=?1", [id])?;
+        tx.execute("DELETE FROM skipped WHERE id=?1", [id])?;
+        tx.execute("INSERT OR REPLACE INTO events(id, digest, epoch) VALUES (?1, ?2, ?3)", params![id, digest, epoch])?;
+    }
+    for (event_id, ordinal, start_byte, end_byte, text) in &stashed.chunks {
+        tx.execute(
+            "INSERT OR REPLACE INTO chunks(event_id, ordinal, start_byte, end_byte, text) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![event_id, ordinal, start_byte, end_byte, text],
+        )?;
+    }
+    for (event_id, ordinal, vector) in &stashed.vectors {
+        tx.execute(
+            "INSERT OR REPLACE INTO chunk_vectors(event_id, ordinal, vector) VALUES (?1, ?2, ?3)",
+            params![event_id, ordinal, vector],
+        )?;
+    }
+    tx.commit()?;
+    Ok(stashed.events.len())
+}
+
 pub(super) fn forget(source: &Path, ids: &[u64]) -> Result<usize> {
     let path = source.with_extension("semantic.sqlite3");
     if !path.exists() || ids.is_empty() {

@@ -367,10 +367,18 @@ fn context_basis(
     layers: &crate::memory::layers::MemoryLayers,
     window: Option<usize>,
 ) -> AppResult<crate::context::resume::Basis> {
+    let base_through = memory.latest_checkpoint()?.map(|checkpoint| checkpoint.through_event_id);
+    let job_through = crate::jobs::open_job_checkpoint().map(|(_, cp)| cp.through_event_id);
+    let sleep_through = match (base_through, job_through) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
     Ok(crate::context::resume::Basis {
         base_prompt: crate::context::resume::prompt_hash(system_prompt),
         catalogs: crate::context::resume::catalogs_hash()?,
-        sleep_through: memory.latest_checkpoint()?.map(|checkpoint| checkpoint.through_event_id),
+        sleep_through,
         layers: crate::context::resume::layers_mark(layers)?,
         archive_through: memory.last_event_id(),
         window,
@@ -513,11 +521,9 @@ impl App {
         // turn header says so from the first input, and deep sleep stays held.
         crate::jobs::init(&data_dir);
         // A goal left active by the last run carries on once the operator has said
-        // something, as nothing autonomous resumes before that.
+        // something, as nothing autonomous resumes before that. Notice is printed
+        // after `jobs::reconcile_paused` so a legacy paused job's goal is hidden first.
         crate::goal::init(&data_dir);
-        if let Some(notice) = crate::goal::startup_notice() {
-            crate::terminal::say_note(&notice);
-        }
         // Q10 reads weaknesses-export.jsonl beside the archive, and it is
         // derived: a log that predates the exporter, or one whose export was
         // deleted, has none until something appends. Writing it here means a
@@ -565,6 +571,13 @@ impl App {
         crate::audit::init(memory.archive_path());
         // Boards and audits as files in projects/ (the stores index them).
         crate::projects::init(memory.archive_path());
+        // Backwards-compatible reconciliation: auto-link same-named projects,
+        // temporarily redact any legacy paused job (vault: None), and hide
+        // blocked projects' boards/audits BEFORE share sync or context resume.
+        crate::jobs::reconcile_paused(&memory);
+        if let Some(notice) = crate::goal::startup_notice() {
+            crate::terminal::say_note(&notice);
+        }
         crate::freeze::init(memory.archive_path());
         // Alt+M's writes go through this archive's own handle.
         crate::tabs::init_memory(&memory);
@@ -573,6 +586,11 @@ impl App {
         crate::share::backup::start();
         // Facts written while the embedder was down, or before vectors existed.
         crate::facts::nudge(&crate::world_model::path_for(&memory));
+        if let Some((_, sidecar)) = crate::jobs::open_job_sidecar_path()
+            && sidecar.exists()
+        {
+            crate::facts::nudge(&sidecar);
+        }
         let layers = crate::memory::layers::MemoryLayers::beside_archive(memory.archive_path());
         let desktop = desktop::DesktopController::new(&data_dir)?;
 
@@ -621,7 +639,8 @@ impl App {
             (resumed.messages, resumed.runtime_through, resumed.built, resumed.window.or(window))
         } else {
             let working_checkpoint=sleep::continuous::runtime_checkpoint(&memory)?;
-            let runtime_through=working_checkpoint.as_ref().map_or(0,|c|c.through_event_id);
+            let job_through = crate::jobs::open_job_checkpoint().map_or(0, |(_, cp)| cp.through_event_id);
+            let runtime_through=working_checkpoint.as_ref().map_or(0,|c|c.through_event_id).max(job_through);
             let runtime = runtime_context::build(
                 runtime_context::ContextMode::Rotated,
                 &system_prompt,
@@ -833,8 +852,8 @@ impl App {
                 crate::clock::mark_rebuilt(crate::clock::Rebuild::Compaction);
                 self.notify_status(
                     &format!(
-                        "[redact] working context rebuilt through event {id} ({tokens} input tokens), so what was \
-                         struck is no longer in front of s0ma"
+                        "[redact] working context rebuilt through event {id} ({tokens} input tokens): the struck text \
+                         is no longer in front of s0ma"
                     ),
                     false,
                 );
@@ -848,7 +867,7 @@ impl App {
                     Err(error) => self.notify_error(&format!("[redact] the context was not rebuilt: {error}")),
                     _ if first => self.notify_status(
                         "[redact] nothing sealed to rebuild the context from: s0ma still holds the struck text in \
-                         context until the next compaction or sleep. Until then, what each turn saves is struck \
+                         context until the next compaction or sleep. Until then, each turn's save is struck \
                          again before the next one",
                         true,
                     ),
@@ -1057,16 +1076,12 @@ impl App {
             // first too. Subagents still working are waited for, not cancelled.
             if let Some(mut due) = self.sleep_schedule.take_due() {
                 let now = crate::clock::now();
-                // A job holds deep sleep back, and a job can last longer than
-                // a sleep's grace, so this is dropped rather than handed back
-                // to wait: holding it would pause subagents and loop mode for
-                // the rest of the job and then skip it anyway. Closing the job
-                // is what runs the next one.
-                if let Some(job) = crate::jobs::sleep_held() {
+                // Only held when `jobs.json` itself is unreadable so job
+                // boundaries cannot be trusted.
+                if let Some(reason) = crate::jobs::sleep_held() {
                     self.notify(&format!(
-                        "\n[sleep] the daily {} sleep is skipped while job \"{job}\" is open: it would write \
-                         the checkpoint and the world model, which a close cannot take anything out of. \
-                         Closing the job lifts the hold; /compact rotates the context meanwhile.",
+                        "\n[sleep] the daily {} sleep is skipped ({reason}): fix jobs.json so deep sleep knows job \
+                         boundaries; /compact rotates the context meanwhile.",
                         due.label(),
                     ));
                     continue;
@@ -1658,24 +1673,35 @@ impl App {
         // lane before checking that all of them are free.
         self.fold_prep.quiesce();
         crate::subagent::prepare_for_sleep(&mut self.memory)?;
-        let Some(sleep_input) = sleep::prepare(&self.memory)? else {
+        let Some(sleep_plan) = sleep::prepare(&self.memory)? else {
             return Ok(None);
         };
-        if let (Some(first), Some(last)) = (sleep_input.source_events.first(), sleep_input.source_events.last()) {
+        if let Some((first, last)) = sleep_plan.event_span() {
+            let track_note = match (&sleep_plan.base, &sleep_plan.job) {
+                (Some(base), Some(job)) => format!(
+                    " ({} base + {} isolated job sidecar)",
+                    base.source_events.len(),
+                    job.input.source_events.len()
+                ),
+                (None, Some(job)) => format!(
+                    " (isolated job sidecar for \"{}\")",
+                    job.name
+                ),
+                _ => String::new(),
+            };
             crate::terminal::say_status(&format!(
-                "[sleep] consolidating {} event(s), #{}–#{}",
-                sleep_input.source_events.len(),
-                first.id,
-                last.id
+                "[sleep] consolidating {} event(s), #{first}–#{last}{track_note}",
+                sleep_plan.total_events(),
             ));
         }
 
         // What working memory still holds as not settled from this window goes
-        // to the world model before the pass runs: integration can then see it
-        // and settle it from the archive, and it outlives the gists this sleep
-        // retires. Failures are not fatal — those items stay open in working
-        // memory, and the next sleep tries again.
-        if let Some(window_through) = sleep_input.source_events.last().map(|event| event.id) {
+        // to the world model (or the open job's isolated sidecar for job-span
+        // items) before the pass runs: integration can then see it and settle
+        // it from the archive, and it outlives the gists this sleep retires.
+        // Failures are not fatal — those items stay open in working memory, and
+        // the next sleep tries again.
+        if let Some(window_through) = sleep_plan.through_event_id() {
             match crate::memory::fold::hand_off_unsettled(&self.layers, &self.memory, window_through) {
                 Ok(report) => {
                     if report.written + report.already + report.retired > 0 {
@@ -1713,7 +1739,7 @@ impl App {
         let sleep_started = std::time::Instant::now();
         let mut last_error: Option<String> = None;
         let deep_sleep = loop {
-            match sleep::run_cycle(&self.system_prompt,&self.memory,&sleep_input,&mut self.threads,&self.sleep_state) {
+            match sleep::run_cycle(&self.system_prompt,&self.memory,&sleep_plan,&mut self.threads,&self.sleep_state) {
                 Ok(result) => break result,
                 Err(error) if llm::is_fatal_error(error.as_ref()) => {
                     // Record the failure where the agent can read it.
@@ -1775,13 +1801,25 @@ impl App {
                 runtime_context::ContextMode::Rotated,
                 &self.system_prompt,
                 &self.memory,
-                Some(&deep_sleep.checkpoint),
+                deep_sleep.checkpoint.as_ref(),
                 &deep_sleep.projections,
                 &self.options,
             )
         })?;
 
-        let through = deep_sleep.checkpoint.through_event_id;
+        let through = deep_sleep.through_event_id;
+        let total_episodes = deep_sleep.episode_ids.len() + deep_sleep.job_episode_ids.len();
+        let all_episode_ids: Vec<String> = deep_sleep
+            .episode_ids
+            .iter()
+            .cloned()
+            .chain(deep_sleep.job_episode_ids.iter().cloned())
+            .collect();
+        let sidecar_note = if deep_sleep.job_checkpoint.is_some() {
+            " (open job consolidated into isolated sidecar)"
+        } else {
+            ""
+        };
 
         // The manifest: what this pass actually stored, as one archive event.
         //
@@ -1790,20 +1828,18 @@ impl App {
         // retention from a header is exactly the "a count is not proof of
         // retained content" failure. This names the episodes so coverage can be
         // inventoried and duplicates spotted.
-        let manifest = if deep_sleep.episode_ids.is_empty() {
+        let manifest = if all_episode_ids.is_empty() {
             format!(
-                "{SLEEP_MANIFEST_START} in {:.0}s, covering events through #{through}. \
-                 No new episodes were committed this pass — integration was already complete when \
-                 it resumed, so the episodes for this span were stored by an earlier attempt.",
+                "{SLEEP_MANIFEST_START} in {:.0}s, covering events through #{through}{sidecar_note}. \
+                 No new episodes were committed this pass.",
                 sleep_started.elapsed().as_secs_f64(),
             )
         } else {
             format!(
-                "{SLEEP_MANIFEST_START} in {:.0}s, covering events through #{through}. \
-                 Committed {} episode(s): {}. Read any of them with episode_get.",
+                "{SLEEP_MANIFEST_START} in {:.0}s, covering events through #{through}{sidecar_note}. \
+                 Committed {total_episodes} episode(s): {}. Read any of them with episode_get.",
                 sleep_started.elapsed().as_secs_f64(),
-                deep_sleep.episode_ids.len(),
-                deep_sleep.episode_ids.join(", "),
+                all_episode_ids.join(", "),
             )
         };
         // Collapsed: one finished line; the manifest itself, expanded.
@@ -1811,7 +1847,7 @@ impl App {
             &format!(
                 "sleep · done in {} · through #{through} · {}",
                 crate::terminal::format_elapsed(sleep_started.elapsed()),
-                match deep_sleep.episode_ids.len() {
+                match total_episodes {
                     0 => "no new episodes".to_owned(),
                     1 => "1 episode committed".to_owned(),
                     n => format!("{n} episodes committed"),
@@ -1978,6 +2014,82 @@ impl App {
         }
 
         Ok(outcome)
+    }
+
+    /// Unconditionally rebuild `self.messages` from the current archive,
+    /// graded memory layers, open loops and boards — even when there is no
+    /// sealed checkpoint yet or the checkpoint cutoff has not advanced.
+    ///
+    /// Used after `/job pause`, `/job resume`, `/job close --yes`, and
+    /// `/job link|unlink` on a paused/closed job so redacted or restored
+    /// content takes effect in live working memory immediately, never leaving
+    /// redacted turns behind in `self.messages`.
+    fn rebuild_working_context(&mut self) -> Result<(u64, Option<usize>), Box<dyn std::error::Error>> {
+        const SCHEDULE: [(usize, usize); 5] = [(1, 1), (2, 1), (4, 2), (8, 4), (16, 8)];
+        let projections = self
+            .sleep_state
+            .current_projections(self.memory.latest_checkpoint()?.as_ref(), &self.threads)?
+            .unwrap_or_default();
+        let tools = self.tools();
+        let probe = Message::user(String::new());
+
+        let mut chosen: Option<(u64, Vec<Message>, Option<usize>)> = None;
+        for (attempt, (recent_divisor, digest_divisor)) in SCHEDULE.iter().enumerate() {
+            let digest_chars = sleep::continuous::DIGEST_BUDGET_CHARS / digest_divisor;
+            let recent_chars = runtime_context::ROTATED_RECENT_MAX_CHARS / recent_divisor;
+            let checkpoint = sleep::continuous::runtime_checkpoint_budgeted(&self.memory, digest_chars)?;
+            let job_through = crate::jobs::open_job_checkpoint().map_or(0, |(_, cp)| cp.through_event_id);
+            let through = checkpoint.as_ref().map_or(0, |c| c.through_event_id).max(job_through);
+            let budget = runtime_context::ContextBudget { recent_max_chars: recent_chars };
+            let runtime = runtime_context::build_budgeted(
+                runtime_context::ContextMode::Rotated,
+                &self.system_prompt,
+                &self.memory,
+                checkpoint.as_ref(),
+                &projections,
+                &self.options,
+                budget,
+            )?;
+            let candidate = vec![Message::system(runtime.system_context)];
+            let last = attempt + 1 == SCHEDULE.len();
+            match crate::context::guard::preflight(&candidate, &probe, &self.options, &tools) {
+                Ok(checked) => {
+                    let tokens = checked.input_tokens;
+                    if tokens <= ROTATED_TARGET_TOKENS || last {
+                        chosen = Some((through, candidate, Some(tokens)));
+                        break;
+                    }
+                }
+                Err(_) => {
+                    // Model server unreachable: still replace live context
+                    // offline so redacted turns never remain in memory.
+                    chosen = Some((through, candidate, None));
+                    break;
+                }
+            }
+        }
+
+        let (through, candidate, tokens) = chosen.expect("rebuild schedule is non-empty");
+        self.messages = candidate;
+        self.last_input_tokens = None;
+        self.context_built = built_now(&self.memory)?;
+        self.arrived.retain(|note| !crate::jobs::blocks_text(note));
+
+        crate::memory::layers::install_memory_message(
+            &mut self.messages,
+            crate::memory::layers::build_memory_message(&self.layers, &self.memory)?,
+        );
+        if let Err(error) = open_loops::refresh_context(&mut self.messages, &self.loops) {
+            crate::terminal::warn_status(&format!("[loops] block not restored after rebuild: {error}"));
+        }
+        if let Err(error) = board::refresh_context(&mut self.messages, &self.boards) {
+            crate::terminal::warn_status(&format!("[board] block not restored after rebuild: {error}"));
+        }
+
+        self.runtime_through = through;
+        self.rotation_warned = false;
+        self.unsealed_since = None;
+        Ok((through, tokens))
     }
 
     // --------------------------------------------------------
@@ -2533,6 +2645,10 @@ impl App {
                 )
             };
 
+            // The end of the reply still held back is drawn with the rest
+            // of it, in the display the turn has.
+            printer.flush();
+
             // Always release raw-mode terminal ownership before
             // handling the result or beginning another agent pass.
             self.input.end_active()?;
@@ -2656,11 +2772,11 @@ impl App {
                         self.messages.push(message);
                     }
 
-                    // /sleep with no following conversational input has
-                    // completed the active cycle. Returning to the outer loop
-                    // prevents a stale interrupted pass from running against
-                    // the newly rebuilt context.
-                    if context_was_reset && self.messages.len() == 1 {
+                    // /sleep or a job context rebuild with no following
+                    // conversational input has completed the active cycle.
+                    // Returning to the outer loop prevents a stale interrupted
+                    // pass from running against the newly rebuilt context.
+                    if context_was_reset && !has_pending_messages {
                         return Ok(());
                     }
 

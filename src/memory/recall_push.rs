@@ -505,7 +505,7 @@ pub fn fact_lookahead(memory: &Hippocampus, input: &str, conversation: &[Message
         let found = crate::facts::find(&memory, &args, crate::facts::Arms::All).map_err(|e| e.to_string())?;
         let chosen = select(found.hits, found.semantic_ran, &shown, config, plan.map(|p| p.query));
         let pushed: Vec<String> = chosen.hits.iter().map(|h| h.id.clone()).collect();
-        crate::facts::note_use(&crate::world_model::path_for(&memory), &pushed);
+        crate::facts::note_use_for_memory(&memory, &pushed);
         Ok(chosen)
     })
 }

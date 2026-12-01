@@ -706,10 +706,22 @@ pub fn execute(boards: &BoardStore, call: &ToolCall, share: &str, run: Run) -> R
             if !open.is_empty() {
                 return Ok(rejected(format!("answer the operator's notes first (board_answer): {}", open.join(", "))));
             }
-            let report = match bounded(&text("report"), 40, MAX_REPORT_CHARS, "report") {
+            let mut report = match bounded(&text("report"), 40, MAX_REPORT_CHARS, "report") {
                 Ok(report) => report,
                 Err(error) => return Ok(rejected(error)),
             };
+            // The audits it used: the results it cites (re-run at verification),
+            // and the harness's audit part under s0ma's text.
+            let cited = crate::audit_report::cite(&board.name, &report, flow.round);
+            if let Some(part) = crate::audit_report::part(&board.name) {
+                report.push_str(&part);
+                if !cited.is_empty() {
+                    report.push_str(&format!(
+                        "\nCited (re-run at verification): {}\n",
+                        cited.iter().map(|(a, c)| format!("{a}/{c}")).collect::<Vec<_>>().join(", ")
+                    ));
+                }
+            }
             let paths: Vec<String> = arguments
                 .get("files")
                 .and_then(Value::as_array)
@@ -986,6 +998,11 @@ pub fn to_verification(boards: &BoardStore, which: &str) -> Result<std::result::
     flow.verification = None;
     flow.verified_at = None;
     flows.put(&flow)?;
+    // The audit results its report cites, and any gate, re-run by the harness
+    // from a clean checkout for the verifier to read.
+    if !crate::audit_ops::for_board(&board.name).is_empty() {
+        crate::audit_report::verify_in_background(board.name.clone(), folder(&board.name));
+    }
     flows.push_event(
         &format!(
             "The operator sent '{}' to verification{}{}. Check it yourself now, independently: from its goal, its test and \
@@ -1060,6 +1077,11 @@ pub fn accept(boards: &BoardStore, which: &str) -> Result<std::result::Result<St
     flow.accepted_at = Some(now());
     commit(&flows, &before, &flow, || boards.deliver(&board.id, &format!(" [verified ({verdict}); accepted by the operator]")))?;
     flows.push_event(&format!("The operator accepted '{}' as delivered (verification: {verdict}). It is closed and complete.", board.name), false)?;
+    // Its audits: the repros offered as regression tests, and keep or let go.
+    if let Some(audits) = crate::audit_report::at_complete(&board.name) {
+        crate::terminal::say_status(&format!("[audit] {} is complete. {audits}", board.name));
+        return Ok(Ok(format!("{} is complete · {audits}", board.name)));
+    }
     Ok(Ok(format!("{} is complete", board.name)))
 }
 
@@ -1202,6 +1224,9 @@ pub fn verifier_task(board: &Board) -> String {
          The write-up: {dir}/report.md\n\
          The files it delivered, as snapshots under their paths on the machine: {dir}/files/\n\
          the operator's review notes and s0ma's answers: {dir}/review.md\n\n\
+         If the project used an audit, {dir}/audit-verification.md is the harness's re-run of the audit results the \
+         write-up cites, from a clean checkout (it may take a few minutes to appear): read it, and if its RESULT says \
+         a cited result differs, the verification fails.\n\n\
          Read the write-up. Run the goal test if it is a command. Read the delivered files and check they do what \
          the write-up says: build them, run their tests, try them. Look for what is missing, wrong, untested or \
          overstated. Change nothing outside /tmp.\n\n\

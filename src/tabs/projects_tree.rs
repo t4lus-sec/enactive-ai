@@ -3,7 +3,9 @@
 //! a folder's `index.md` (with what is in it), a markdown file, a board's
 //! or an audit's page made from its file, another file's text. As in the
 //! share tab, ⏎ gives the page the keys (↑↓ scroll it, Esc gives them back)
-//! and `e` edits a page in the editor, which closes back here. A double
+//! and `e` edits a page in the editor, which closes back here. A markdown
+//! or a text file then takes the whole tab, the tree put away until the
+//! keys go back: its lines, and its tables, have the tab's full width. A double
 //! click on a board or an audit (or `o`) opens it: a board in its stage's
 //! subtab, an audit in the audit tab, Esc coming back here. The wheel
 //! scrolls what it is over, the page or the tree. Folders, pages, boards
@@ -56,6 +58,10 @@ enum Purpose {
     Comment(On),
     /// A reply in a thread.
     Reply(On, String),
+    /// A new milestone in `<project>/index.md`.
+    MilestoneAdd(String),
+    /// Set or clear a milestone's due date.
+    MilestoneDue { project: String, id: String },
 }
 
 /// What a comment is on, from the tab.
@@ -71,6 +77,15 @@ struct Threads {
     on: On,
     /// (id, line), each thread's.
     list: Vec<(String, String)>,
+    pick: usize,
+}
+
+/// `M`: the milestones of the selected project, to add, toggle, or date.
+#[derive(Clone, Debug)]
+struct MilestonesOverlay {
+    project: String,
+    /// (id, status, display_line)
+    list: Vec<(String, crate::projects::milestones::Status, String)>,
     pick: usize,
 }
 
@@ -97,6 +112,7 @@ struct Live {
     /// `m`: the folder to move the selected item to.
     moving: Option<(String, Vec<String>, usize)>,
     threads: Option<Threads>,
+    milestones: Option<MilestonesOverlay>,
     armed: Option<(char, String)>,
     /// The page as last rendered: for what, how wide, its lines.
     page: Option<(String, usize, Vec<String>)>,
@@ -109,6 +125,9 @@ struct Live {
     /// ⏎ on an item: its page has the keys (↑↓ scroll it), as the share
     /// tab's file strip does.
     viewing: bool,
+    /// That item is a markdown or a text file: while its page has the keys
+    /// it takes the whole tab, the tree put away.
+    whole: bool,
     /// Where the page was drawn: beside the tree from this column, or under
     /// it from this body row. For the wheel.
     page_at: Option<PageAt>,
@@ -258,6 +277,20 @@ fn row_line(row: &Row, saved: &Saved, here: bool, width: usize) -> Line {
                 _ => node.name.clone(),
             };
             let info = match node.kind {
+                NodeKind::Project => {
+                    let mut parts = Vec::new();
+                    if let Some((job, state)) = crate::jobs::job_of_project(&node.rel) {
+                        parts.push(match state {
+                            crate::jobs::State::Open => format!("job {job}"),
+                            crate::jobs::State::Paused => format!("job {job} · paused"),
+                            crate::jobs::State::Closed => format!("job {job} · closed"),
+                        });
+                    }
+                    if let Some(badge) = crate::projects::milestones::summary_badge(&node.rel) {
+                        parts.push(badge);
+                    }
+                    parts.join(" · ")
+                }
                 NodeKind::Board => board_info(&node.rel).map(|i| format!("{} · r{} · {}/{}", if i.stage == "working" { i.status.clone() } else { i.stage.clone() }, i.round, i.steps_used, i.budget)).unwrap_or_default(),
                 NodeKind::Audit => crate::projects::abs(&node.rel).and_then(|p| summary::audit(&p)).map(|a| format!("audit · {}", a.status)).unwrap_or_else(|| "audit".into()),
                 _ => String::new(),
@@ -292,6 +325,9 @@ fn row_line(row: &Row, saved: &Saved, here: bool, width: usize) -> Line {
     line.push((Style::Dim, info));
     line
 }
+
+/// A file no larger than this is shown as text, when it is text.
+const TEXT_LIMIT: usize = 256 * 1024;
 
 /// The selected item's page, as markdown.
 fn page_text(row: &Row) -> String {
@@ -347,7 +383,7 @@ fn page_text(row: &Row) -> String {
                     None => format!("# {}\n\nThis file can't be read as an audit.\n", node.name),
                 },
                 NodeKind::File => match std::fs::read(&path) {
-                    Ok(bytes) if bytes.len() <= 256 * 1024 && std::str::from_utf8(&bytes).is_ok() => format!("```\n{}\n```\n", String::from_utf8_lossy(&bytes)),
+                    Ok(bytes) if bytes.len() <= TEXT_LIMIT && std::str::from_utf8(&bytes).is_ok() => format!("```\n{}\n```\n", String::from_utf8_lossy(&bytes)),
                     Ok(bytes) => format!("*Not text · {} bytes*\n", bytes.len()),
                     Err(error) => format!("*{error}*\n"),
                 },
@@ -398,10 +434,12 @@ fn input_line(input: &Input) -> Line {
         Purpose::Project => "new project › ",
         Purpose::Board(_) => "new board, its name › ",
         Purpose::Goal { .. } => "its goal › ",
-        Purpose::Audit { .. } => "audit what (name path… --scope …) › ",
+        Purpose::Audit { .. } => "audit (name path… --scope …) › ",
         Purpose::Rename(_) => "rename › ",
         Purpose::Comment(_) => "comment › ",
         Purpose::Reply(..) => "reply › ",
+        Purpose::MilestoneAdd(_) => "milestone (title [--due YYYY-MM-DD] [--active]) › ",
+        Purpose::MilestoneDue { .. } => "due date (YYYY-MM-DD, +7d, clear) › ",
     };
     let before: String = input.text[..input.cursor].iter().collect();
     let at: String = input.text.get(input.cursor).map_or(" ".into(), |c| c.to_string());
@@ -433,10 +471,19 @@ pub(super) fn body(tab: &mut Open, width: usize, rows_left: usize) -> (Vec<Line>
         out.push(Vec::new());
         let body_rows = rows_left.saturating_sub(out.len() + 1);
         let split = super::in_split();
-        let beside = width >= 100 && !split;
+        // A file being read has the tab to itself.
+        let whole = live.viewing && live.whole;
+        let beside = width >= 100 && !split && !whole;
         let tree_width = if beside { (width * 45 / 100).clamp(40, 70) } else { width };
         let page_width = if beside { width.saturating_sub(tree_width + 3) } else { width.saturating_sub(2) };
-        let (tree_rows, page_rows) = if beside { (body_rows, body_rows) } else { (body_rows / 2, body_rows.saturating_sub(body_rows / 2 + 1)) };
+        let (tree_rows, page_rows) = if whole {
+            // The tree keeps its place for when it is back.
+            (live.tree_rows.max(1), body_rows)
+        } else if beside {
+            (body_rows, body_rows)
+        } else {
+            (body_rows / 2, body_rows.saturating_sub(body_rows / 2 + 1))
+        };
         live.tree_rows = tree_rows;
         live.page_rows = page_rows;
         // The tree, scrolled to keep the selection in view.
@@ -470,9 +517,16 @@ pub(super) fn body(tab: &mut Open, width: usize, rows_left: usize) -> (Vec<Line>
                 let key = stamp_of(row);
                 let fresh = live.page.as_ref().is_some_and(|(k, w, _)| *k == key && *w == page_width);
                 if !fresh {
+                    // The same page at another width (the tree put away or
+                    // back, the window resized) keeps about its place.
+                    let before = live.page.as_ref().filter(|(k, _, _)| *k == key).map(|(_, _, lines)| lines.len());
                     let text = page_text(row);
-                    live.page = Some((key, page_width, crate::markdown::render_lines(&text, page_width.max(10))));
-                    live.saved.page_scroll = 0;
+                    let lines = crate::markdown::render_lines(&text, page_width.max(10));
+                    live.saved.page_scroll = match before {
+                        Some(before) if before > 0 => live.saved.page_scroll * lines.len() / before,
+                        _ => 0,
+                    };
+                    live.page = Some((key, page_width, lines));
                 }
                 live.page.as_ref().map(|(_, _, l)| l.clone()).unwrap_or_default()
             }
@@ -486,8 +540,19 @@ pub(super) fn body(tab: &mut Open, width: usize, rows_left: usize) -> (Vec<Line>
             .map(|row| vec![(Style::Raw, row.clone())])
             .collect();
         let rule = if live.viewing { Style::Cursor } else { Style::Dim };
-        live.page_at = Some(if beside { PageAt::Column(tree_width + 3) } else { PageAt::Row(out.len() + tree_rows + 1) });
-        if beside {
+        live.page_at = Some(if whole {
+            PageAt::Row(out.len())
+        } else if beside {
+            PageAt::Column(tree_width + 3)
+        } else {
+            PageAt::Row(out.len() + tree_rows + 1)
+        });
+        if whole {
+            out.extend(shown.into_iter().map(|mut l| {
+                l.insert(0, (Style::Plain, "  ".into()));
+                l
+            }));
+        } else if beside {
             for r in 0..body_rows {
                 let mut line = super::fit_line(&tree_lines.get(r).cloned().unwrap_or_default(), tree_width);
                 line.push((rule, " │ ".into()));
@@ -522,6 +587,21 @@ pub(super) fn body(tab: &mut Open, width: usize, rows_left: usize) -> (Vec<Line>
                 let style = if i == threads.pick { Style::Cursor } else { Style::Plain };
                 out.push(pick_row(vec![(style, format!("    {}", clip(line, width.saturating_sub(6))))], Click::Pick(Pick::ProjectsMove(i))));
             }
+        } else if let Some(ms) = &live.milestones
+            && live.input.is_none()
+        {
+            let shown = ms.list.len().clamp(1, 8);
+            out.truncate(rows_left.saturating_sub(shown + 2));
+            out.push(vec![(Style::Status, format!("  milestones ({}):", ms.project))]);
+            if ms.list.is_empty() {
+                out.push(vec![(Style::Dim, "    (none yet — press a to add)".to_string())]);
+            } else {
+                let start = ms.pick.saturating_sub(7);
+                for (i, (_, _, line)) in ms.list.iter().enumerate().skip(start).take(8) {
+                    let style = if i == ms.pick { Style::Cursor } else { Style::Plain };
+                    out.push(pick_row(vec![(style, format!("    {}", clip(line, width.saturating_sub(6))))], Click::Pick(Pick::ProjectsMove(i))));
+                }
+            }
         } else if let Some(input) = &live.input {
             out.truncate(rows_left.saturating_sub(1));
             out.push(input_line(input));
@@ -553,6 +633,9 @@ fn hints(live: &Live, row: Option<&Row>) -> Vec<(&'static str, &'static str)> {
     }
     if live.threads.is_some() && live.input.is_none() {
         return vec![("↑↓", "pick"), ("⏎", "resolve"), ("r", "reply"), ("esc", "close")];
+    }
+    if live.milestones.is_some() && live.input.is_none() {
+        return vec![("a", "add"), ("s", "start"), ("⏎", "done/reopen"), ("b", "block"), ("t", "due"), ("x", "remove"), ("esc", "close")];
     }
     if live.input.is_some() {
         return vec![("⏎", "ok"), ("esc", "cancel")];
@@ -598,6 +681,9 @@ fn hints(live: &Live, row: Option<&Row>) -> Vec<(&'static str, &'static str)> {
             if !matches!(node.kind, NodeKind::File) {
                 out.push(("c", "comment"));
                 out.push(("x", "comments"));
+            }
+            if crate::projects::project_of_rel(&node.rel).is_some() {
+                out.push(("M", "milestones"));
             }
             out.push(("del", "delete"));
         }
@@ -660,6 +746,51 @@ pub(super) fn key(tab: &mut Open, key: &KeyEvent) -> Outcome {
                 }
             }
             _ => with(|live| live.threads = None),
+        }
+        return Outcome::Stay;
+    }
+    // The milestones overlay.
+    if let Some(ms) = with(|live| live.milestones.clone()) {
+        let picked = ms.list.get(ms.pick).map(|(id, status, _)| (id.clone(), *status));
+        match key.code {
+            KeyCode::Up => with(|live| live.milestones.as_mut().map(|m| m.pick = m.pick.saturating_sub(1))).unwrap_or(()),
+            KeyCode::Down => with(|live| live.milestones.as_mut().map(|m| m.pick = (m.pick + 1).min(m.list.len().saturating_sub(1)))).unwrap_or(()),
+            KeyCode::Char('a') => start(Purpose::MilestoneAdd(ms.project.clone()), ""),
+            KeyCode::Char('s') => {
+                if let Some((id, _)) = picked {
+                    note(tab, crate::projects::milestones::set_status(&ms.project, &id, crate::projects::milestones::Status::Active, false).map(|_| String::new()));
+                    refresh_milestones(&ms.project, ms.pick);
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('d') => {
+                if let Some((id, status)) = picked {
+                    let next = if status == crate::projects::milestones::Status::Done {
+                        crate::projects::milestones::Status::Active
+                    } else {
+                        crate::projects::milestones::Status::Done
+                    };
+                    note(tab, crate::projects::milestones::set_status(&ms.project, &id, next, false).map(|_| String::new()));
+                    refresh_milestones(&ms.project, ms.pick);
+                }
+            }
+            KeyCode::Char('b') => {
+                if let Some((id, _)) = picked {
+                    note(tab, crate::projects::milestones::set_status(&ms.project, &id, crate::projects::milestones::Status::Blocked, false).map(|_| String::new()));
+                    refresh_milestones(&ms.project, ms.pick);
+                }
+            }
+            KeyCode::Char('t') => {
+                if let Some((id, _)) = picked {
+                    start(Purpose::MilestoneDue { project: ms.project.clone(), id }, "");
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Delete => {
+                if let Some((id, _)) = picked {
+                    note(tab, crate::projects::milestones::remove(&ms.project, &id, false).map(|_| String::new()));
+                    refresh_milestones(&ms.project, ms.pick);
+                }
+            }
+            _ => with(|live| live.milestones = None),
         }
         return Outcome::Stay;
     }
@@ -806,6 +937,13 @@ pub(super) fn key(tab: &mut Open, key: &KeyEvent) -> Outcome {
                 && !refresh_threads(on, 0)
             {
                 tab.note("no open comments", true);
+            }
+        }
+        KeyCode::Char('M') => {
+            if let Some(Row::Node(node)) = row.as_ref()
+                && let Some(project) = crate::projects::project_of_rel(&node.rel)
+            {
+                refresh_milestones(project, 0);
             }
         }
         KeyCode::Char('A') => {
@@ -1018,6 +1156,19 @@ fn submit(tab: &mut Open, input: Input) {
             refresh_threads(on, with(|live| live.threads.as_ref().map_or(0, |t| t.pick)));
             return;
         }
+        Purpose::MilestoneAdd(project) => {
+            let res = crate::projects::milestones::parse_add_args(&text)
+                .and_then(|(title, status, due)| crate::projects::milestones::add(&project, &title, status, due.as_deref(), false).map(|_| String::new()));
+            note(tab, res);
+            refresh_milestones(&project, usize::MAX);
+            return;
+        }
+        Purpose::MilestoneDue { project, id } => {
+            let res = crate::projects::milestones::set_due(&project, &id, Some(&text), false).map(|_| String::new());
+            note(tab, res);
+            refresh_milestones(&project, with(|live| live.milestones.as_ref().map_or(0, |m| m.pick)));
+            return;
+        }
     };
     match made {
         Ok(rel) => {
@@ -1075,6 +1226,41 @@ fn refresh_threads(on: On, pick: usize) -> bool {
     any
 }
 
+/// The milestones of `project`, listed for `M`.
+fn refresh_milestones(project: &str, pick: usize) {
+    let rows = crate::projects::milestones::list(project).unwrap_or_default();
+    let list: Vec<(String, crate::projects::milestones::Status, String)> = rows
+        .into_iter()
+        .map(|m| {
+            let mark = match m.status {
+                crate::projects::milestones::Status::Done => "[+]",
+                crate::projects::milestones::Status::Active => "[*]",
+                crate::projects::milestones::Status::Blocked => "[!]",
+                crate::projects::milestones::Status::Planned => "[ ]",
+            };
+            let date = m
+                .completed
+                .as_deref()
+                .map(|d| format!(" · done {d}"))
+                .or_else(|| m.due.as_deref().map(|d| format!(" · due {d}")))
+                .or_else(|| m.started.as_deref().map(|d| format!(" · started {d}")))
+                .or_else(|| m.created.as_deref().map(|d| format!(" · {d}")))
+                .unwrap_or_default();
+            let line = format!("{mark} {} {}{date}", m.id, m.title);
+            (m.id, m.status, line)
+        })
+        .collect();
+    let clamped = pick.min(list.len().saturating_sub(1));
+    with(|live| {
+        live.milestones = Some(MilestonesOverlay {
+            project: project.to_string(),
+            list,
+            pick: clamped,
+        });
+        live.page = None;
+    });
+}
+
 fn resolve(on: &On, id: &str) -> Result<(), String> {
     match on {
         On::Board { id: board, .. } => {
@@ -1088,7 +1274,9 @@ fn resolve(on: &On, id: &str) -> Result<(), String> {
 /// A page comment or reply of the operator's reaches the agent with his
 /// next message (a board's shows in its board_read).
 fn told_agent(on: &On, text: &str) {
-    if let On::Page(page) = on {
+    if let On::Page(page) = on
+        && !crate::projects::is_blocked_rel(page)
+    {
         crate::audit::ops::needs_s0ma(format!("· a comment from the operator on projects/{page}: {text} (project_read it; comment_reply to answer)"));
     }
 }
@@ -1201,12 +1389,30 @@ fn enter(tab: &mut Open, row: &Row) -> Outcome {
             // double click on a page) gives the page the keys, as the share
             // tab's strip.
             NodeKind::Board | NodeKind::Audit if double_clicked(&node.rel) => open_full(tab, node),
-            NodeKind::Page | NodeKind::File | NodeKind::Board | NodeKind::Audit => with(|live| live.viewing = true),
+            NodeKind::Page | NodeKind::File | NodeKind::Board | NodeKind::Audit => {
+                // A markdown or a text file is read with the tree put away.
+                let whole = match node.kind {
+                    NodeKind::Page => true,
+                    NodeKind::File => is_text(&node.rel),
+                    _ => false,
+                };
+                with(|live| {
+                    live.viewing = true;
+                    live.whole = whole;
+                });
+            }
         },
         Row::Trash(_) => with(|live| live.saved.trash_open = !live.saved.trash_open),
         Row::Trashed(_) => {}
     }
     Outcome::Stay
+}
+
+/// A file the page shows as text (`page_text`): small enough, and UTF-8.
+fn is_text(rel: &str) -> bool {
+    crate::projects::abs(rel)
+        .and_then(|path| std::fs::read(path).ok())
+        .is_some_and(|bytes| bytes.len() <= TEXT_LIMIT && std::str::from_utf8(&bytes).is_ok())
 }
 
 /// ⏎ right after a click on the same row: the double click's.
@@ -1342,6 +1548,9 @@ pub(super) fn pick_move(index: usize) {
         if let Some(threads) = live.threads.as_mut() {
             threads.pick = index.min(threads.list.len().saturating_sub(1));
         }
+        if let Some(ms) = live.milestones.as_mut() {
+            ms.pick = index.min(ms.list.len().saturating_sub(1));
+        }
     });
 }
 
@@ -1372,7 +1581,7 @@ pub(super) fn busy() -> bool {
 
 /// Typing here: the tab's letters are not switches.
 pub(super) fn typing_now() -> bool {
-    with(|live| live.input.is_some() || live.moving.is_some() || live.threads.is_some())
+    with(|live| live.input.is_some() || live.moving.is_some() || live.threads.is_some() || live.milestones.is_some())
 }
 
 #[cfg(test)]

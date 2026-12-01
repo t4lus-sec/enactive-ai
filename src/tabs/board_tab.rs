@@ -439,7 +439,7 @@ pub(super) fn board_key(tab: &mut Open, key: &KeyEvent, display: &ActiveDisplay,
                 }
                 tab.board_read = None;
             } else {
-                tab.ask(format!("del again unlinks {audit} from {board}{}", if tab.draft.is_empty() { "" } else { ", with what you typed as the reason" }));
+                tab.ask(format!("del again unlinks {audit} from {board}{}", if tab.draft.is_empty() { "" } else { ", the draft as the reason" }));
                 tab.board_unhint = Some(mark);
             }
             return Ok(Outcome::Stay);

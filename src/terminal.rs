@@ -349,26 +349,6 @@ pub fn warn(text: &str) {
     harness_output(Entry::Line(text.clone()), || eprintln!("{text}"));
 }
 
-/// The sleep reflection's reasoning begins: shown like a turn's thinking
-/// (one line that counts it, collapsed; the text itself, expanded).
-pub fn reflection_begin() {
-    harness_output(Entry::Pass, || print!("\n{THINKING_STYLE}[Reflecting]\n"));
-}
-
-/// More of the sleep reflection's reasoning.
-pub fn reflection(text: &str) {
-    let text = safe_text(text);
-    harness_output(Entry::Reasoning(text.clone()), || {
-        print!("{text}");
-        let _ = io::stdout().flush();
-    });
-}
-
-/// The sleep reflection's reasoning is over.
-pub fn reflection_end() {
-    harness_output(Entry::Pass, || println!("{RESET}"));
-}
-
 // ============================================================
 // ACTIVE DISPLAY
 // ============================================================
@@ -538,17 +518,68 @@ fn restore_codes(alternate: bool) -> String {
 /// movement (crossterm's EnableMouseCapture asks for every motion too). Off
 /// whenever raw mode is, or the wheel's reports would be echoed as text.
 /// A drag selects text and copies it on release, in a tab or on the page
-/// (`tabs::select_from_page`); the terminal's own selection takes Shift.
+/// (`tabs::select_from_page`); the terminal's own selection takes Shift, or a
+/// press with Ctrl first, which hands it the mouse (`lend_mouse`).
 /// 1002 adds movement while a button is held (dragging a selection in the
 /// editor); plain movement is still not reported.
 const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
 static MOUSE: AtomicBool = AtomicBool::new(false);
 
-/// Mouse reporting on or off; only a change is written.
+/// When the mouse was handed to the terminal (`lend_mouse`).
+static LENT: Mutex<Option<Instant>> = Mutex::new(None);
+/// How long the terminal keeps it when no key takes it back.
+const LEND: Duration = Duration::from_secs(20);
+/// What says so, where it is said.
+pub const LENT_NOTE: &str = "mouse with the terminal: drag again · any key takes it back";
+
+/// Whether the operator turned mouse reporting off for good
+/// (`S0MA_MOUSE=off`): every gesture is the terminal's own.
+fn mouse_refused() -> bool {
+    static REFUSED: OnceLock<bool> = OnceLock::new();
+    *REFUSED.get_or_init(|| std::env::var("S0MA_MOUSE").is_ok_and(|value| matches!(value.trim(), "off" | "0" | "terminal")))
+}
+
+/// A press or drag with Ctrl held hands the mouse to the terminal, for its
+/// own selection (a block with Ctrl in most, copied by its own key): mouse
+/// reporting goes off until a key is pressed, or `LEND` passes. The terminal
+/// did not see this press, so the drag has to be made again. Whether `event`
+/// was such a press (the caller drops it, and says `LENT_NOTE`).
+pub fn lend_mouse(event: &crossterm::event::Event) -> bool {
+    use crossterm::event::Event;
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
+    let Event::Mouse(mouse) = event else { return false };
+    if !mouse.modifiers.contains(KeyModifiers::CONTROL) || !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left)) {
+        return false;
+    }
+    set_mouse(false);
+    *crate::util::locked(&LENT) = Some(Instant::now());
+    true
+}
+
+/// A key was pressed: the mouse is the agent's again.
+pub fn mouse_back(event: &crossterm::event::Event) {
+    use crossterm::event::Event;
+    if matches!(event, Event::Key(_)) && crate::util::locked(&LENT).take().is_some() {
+        set_mouse(true);
+    }
+}
+
+/// Mouse reporting on or off; only a change is written. Not on while the
+/// terminal has the mouse.
 pub fn set_mouse(on: bool) {
     if torn_down() {
         return;
+    }
+    if on {
+        if mouse_refused() {
+            return;
+        }
+        let mut lent = crate::util::locked(&LENT);
+        match *lent {
+            Some(since) if since.elapsed() < LEND => return,
+            _ => *lent = None,
+        }
     }
     if MOUSE.swap(on, Ordering::SeqCst) != on {
         let mut stdout = io::stdout();
@@ -1494,6 +1525,31 @@ impl ActiveDisplay {
         Ok(page::rows(&text, columns).rows)
     }
 
+    /// `conversation_rows`, with the fenced code in them (each block's rows
+    /// and its text as written) and the record's revision they were drawn
+    /// at: all from the record as it is at one moment, for a right-click on
+    /// a block (`tabs.rs`).
+    pub fn conversation_code(&self, columns: usize, other_detail: bool) -> io::Result<(u64, Vec<String>, Vec<crate::transcript::CodeBlock>)> {
+        let state = self.lock()?;
+        let mut detail = state.renderer.detail;
+        if other_detail {
+            detail = detail.toggled();
+        }
+        let chars_per_token = state.renderer.chars_per_token;
+        let (_, text) = redraw_conversation(&state.record, detail, chars_per_token, columns, !state.active);
+        // Drawn once more aside, its blocks' lines marked.
+        let (mut finder, marked) =
+            redraw_with(Renderer::new(detail, chars_per_token).finding_code(), &state.record, columns, !state.active);
+        let revision = state.record.revision();
+        drop(state);
+        let rows = page::rows(&text, columns).rows;
+        let marked = page::rows(&marked, columns).rows;
+        // The marks take no room, so the rows are the same ones; were they
+        // not, a block's rows would be another's.
+        let blocks = if marked.len() == rows.len() { crate::transcript::code_blocks(&marked, finder.take_code()) } else { Vec::new() };
+        Ok((revision, rows, blocks))
+    }
+
     /// How many rows of the conversation the page shows at `rows` high: under
     /// the top two, above the turn's pane or the prompt's row.
     pub fn page_rows(&self, rows: u16) -> usize {
@@ -1836,7 +1892,12 @@ fn redraw_conversation(
     columns: usize,
     finish: bool,
 ) -> (Renderer, String) {
-    let mut renderer = Renderer::new(detail, chars_per_token);
+    redraw_with(Renderer::new(detail, chars_per_token), record, columns, finish)
+}
+
+/// `redraw_conversation`, by `renderer`.
+fn redraw_with(mut renderer: Renderer, record: &TranscriptRecord, columns: usize, finish: bool) -> (Renderer, String) {
+    let detail = renderer.detail;
     let mut text = String::new();
     let (entries, partial) = record.replay(detail);
     let mut out = Out { text: &mut text, columns, wrapping: true };
@@ -2125,7 +2186,10 @@ impl StreamPrinter {
         let operator_revision = display.operator_revision().unwrap_or(0);
         Self {
             display,
-            markdown: MarkdownStream::new(),
+            // Tables are laid out where the transcript is drawn, each time
+            // it is (`transcript::Renderer::apply`), so one drawn again at
+            // another width still fits.
+            markdown: MarkdownStream::new().keeping_tables(),
             operator_revision,
         }
     }
@@ -2202,6 +2266,13 @@ impl StreamPrinter {
         self.display.request_sent()?;
         self.display.set_activity(Activity::Waiting)?;
         Ok(())
+    }
+
+    /// The model's pass is over: reply text still held back (a line not
+    /// ended, a table) goes out now, while the display that lays it out is
+    /// still up. `finish` or `finish_interrupted` follows.
+    pub fn flush(&mut self) {
+        let _ = self.flush_markdown();
     }
 
     pub fn finish(&mut self) {

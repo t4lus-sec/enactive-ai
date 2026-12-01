@@ -546,7 +546,7 @@ pub fn exhaustion_proposed(snapshot: &Snapshot, width: usize) -> Vec<Line> {
         }
     }
     lines.extend(said);
-    lines.push(vec![(Style::Dim, "      s0ma reports what it tried (board_report), then it comes to your review".into())]);
+    lines.push(vec![(Style::Dim, "      report pending, then your review".into())]);
     lines
 }
 
@@ -563,7 +563,7 @@ pub fn write_up_due(snapshot: &Snapshot, width: usize) -> Vec<Line> {
         }
     }
     lines.extend(said);
-    lines.push(vec![(Style::Dim, "      s0ma writes its report (board_report), then it comes to your review".into())]);
+    lines.push(vec![(Style::Dim, "      report pending, then your review".into())]);
     lines
 }
 

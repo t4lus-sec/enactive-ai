@@ -309,6 +309,11 @@ pub(crate) fn take_note() -> Option<String> {
     let now: Vec<String> = editor
         .docs
         .iter()
+        .filter(|doc| {
+            !crate::projects::is_blocked_share_path(&doc.path)
+                && !crate::jobs::blocks_text(&doc.path)
+                && !crate::jobs::blocks_text(&doc.shown())
+        })
         .map(|doc| format!("{}{}", doc.shown(), if doc.dirty_now() { " (unsaved changes)" } else { "" }))
         .collect();
     let line = if now.is_empty() { String::new() } else { now.join(", ") };

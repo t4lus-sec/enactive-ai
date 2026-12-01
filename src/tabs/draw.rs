@@ -159,6 +159,7 @@ pub(super) fn compose_frame(tab: &mut Open, display: &ActiveDisplay, (columns, r
         tab.back = tab.back.min(longest);
     }
     let start = longest.saturating_sub(tab.back);
+    tab.shown_from = start;
     frame.extend(body.into_iter().skip(start).take(window));
     frame.resize(top + body_rows, Vec::new());
     // Text selected with the mouse: lined up with what this frame shows,
@@ -732,7 +733,7 @@ pub(super) fn prompt_line(tab: &Open, width: usize) -> (Line, usize) {
             (View::Board, Adding::Hint) => "hint for s0ma · ^t a lead or finding",
             (View::Board, Adding::Lead) => "a lead of yours to explore (p1–p10 first: its priority)",
             (View::Board, Adding::Claim(_)) => "a claim for the audit: yours, accepted",
-            (View::Board, _) => "what you found",
+            (View::Board, _) => "a finding",
             (View::Page, _) => "to s0ma",
             _ => "a direction, taken before its next step",
         };

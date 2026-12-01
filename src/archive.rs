@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 pub mod recall;
 mod semantic;
-pub(crate) use semantic::{truncate_for_embedding, yield_to_generation, Embedder};
+pub(crate) use semantic::{truncate_for_embedding, yield_to_generation, Embedder, StashedSemantic};
 
 /// FTS5 query text for `query`, for other keyword indexes (the facts').
 pub(crate) fn match_expression(query: &str, require_all: bool) -> Option<String> {
@@ -186,6 +186,17 @@ pub(crate) fn forget_events(memory: &Hippocampus, ids: &[u64]) -> Forgotten {
         Err(error) => report.failures.push(format!("the semantic index: {error}")),
     }
     report
+}
+
+/// Snapshot the semantic index rows for `ids` before `forget_events` removes
+/// them (for job pause). Best effort: returns None on error or empty.
+pub(crate) fn stash_semantic(memory: &Hippocampus, ids: &[u64]) -> Option<StashedSemantic> {
+    semantic::stash(memory.archive_path(), ids).ok().flatten()
+}
+
+/// Restore stashed semantic index rows when a paused job resumes.
+pub(crate) fn restore_semantic(memory: &Hippocampus, stashed: &StashedSemantic) -> Result<usize, String> {
+    semantic::restore(memory.archive_path(), stashed).map_err(|error| error.to_string())
 }
 
 /// What `forget_events` managed, and what it could not.

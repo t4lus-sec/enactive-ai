@@ -67,7 +67,8 @@ pub(super) fn feed_lines(feed: &Feed, expanded: bool, width: usize, now: Instant
         match item {
             Item::Reasoning(text) => renderer.apply(&mut out, first, last, &Entry::Reasoning(safe_text(text))),
             Item::Text(text) => {
-                let mut markdown = crate::markdown::MarkdownStream::new();
+                // Its tables are laid out by the renderer, for the tab's width.
+                let mut markdown = crate::markdown::MarkdownStream::new().keeping_tables();
                 let mut styled = markdown.push(&safe_text(text));
                 styled.push_str(&markdown.finish());
                 renderer.apply(&mut out, first, last, &Entry::Answer(styled));

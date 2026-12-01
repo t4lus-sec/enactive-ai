@@ -132,32 +132,44 @@ fn sync(db: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-/// Episode IDs matching `query`, best first by BM25. The expression is built
-/// by the archive's keyword index, so no query text is ever parsed as FTS5
-/// syntax.
-fn keyword_matches(db: &Connection, query: &str, require_all: bool) -> Result<Vec<String>> {
+/// Episode IDs matching `query` with their BM25 score (lower = stronger match),
+/// best first. The expression is built by the archive's keyword index, so no
+/// query text is ever parsed as FTS5 syntax.
+fn keyword_matches(db: &Connection, query: &str, require_all: bool) -> Result<Vec<(String, f64)>> {
     let Some(expression) = crate::archive::fts::match_expression(query, require_all) else {
         return Ok(Vec::new());
     };
     Ok(db
         .prepare(
-            "SELECT episode_id FROM episode_text
+            "SELECT episode_id, bm25(episode_text) FROM episode_text
              WHERE episode_text MATCH ?1 ORDER BY bm25(episode_text), rowid LIMIT ?2",
         )?
-        .query_map(params![expression, POOL as i64], |r| r.get::<_, String>(0))?
+        .query_map(params![expression, POOL as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))?
         .collect::<rusqlite::Result<_>>()?)
 }
 
-/// One arm's ranking, as the episodes a reader should actually be offered: a
-/// match on a superseded episode becomes the correction that replaced it, and
-/// the first place an episode takes is the one it keeps.
-fn current_in_order(db: &Connection, matched: Vec<String>) -> Result<Vec<(String, String)>> {
+/// One arm's ranking across all active episode stores, as the episodes a reader
+/// should actually be offered: a match on a superseded episode becomes the
+/// correction that replaced it, and the first place an episode takes is the one
+/// it keeps.
+fn literal_arm(dbs: &mut [Connection], query: &str, require_all: bool) -> Result<Vec<(String, String)>> {
+    let mut scored: Vec<(String, String, f64)> = Vec::new();
+    for db in dbs.iter_mut() {
+        sync(db)?;
+        for (origin, score) in keyword_matches(db, query, require_all)? {
+            for id in current_ids(db, &origin)? {
+                scored.push((id, origin.clone(), score));
+            }
+        }
+    }
+    scored.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
     let mut ordered = Vec::new();
     let mut seen = BTreeSet::new();
-    for origin in matched {
-        for id in current_ids(db, &origin)? {
-            if seen.insert(id.clone()) {
-                ordered.push((id, origin.clone()));
+    for (id, origin, _) in scored {
+        if seen.insert(id.clone()) {
+            ordered.push((id, origin));
+            if ordered.len() >= POOL {
+                break;
             }
         }
     }
@@ -273,19 +285,17 @@ fn created_at(db: &Connection, id: &str) -> Result<String> {
         .unwrap_or_default())
 }
 
-/// Search the episode store. `Ok` with an `ok: false` body when there is no
-/// store yet, so a fresh installation reads as empty rather than broken.
+/// Search all active episode stores (base + currently open job sidecar, when
+/// open). `Ok` with an `ok: false` body when there is no store yet, so a fresh
+/// installation reads as empty rather than broken.
 pub(super) fn search(memory: &Hippocampus, query: &str, limit: usize, mode: Mode) -> Result<Value> {
     let query = query.trim();
     if query.is_empty() {
         return Err("episode query must not be empty".into());
     }
     let source = memory.archive_path();
-    if !db_path(source).exists() {
-        return Ok(json!({"ok": false, "error": "No episode store yet"}));
-    }
-    let mut db = connect(source)?;
-    if !has_episodes(&db)? {
+    let mut dbs = open_episode_dbs(source)?;
+    if dbs.is_empty() {
         return Ok(json!({"ok": false, "error": "No episode store yet"}));
     }
     let limit = limit.clamp(1, 10);
@@ -298,14 +308,13 @@ pub(super) fn search(memory: &Hippocampus, query: &str, limit: usize, mode: Mode
 
     let mut literal = Vec::new();
     if mode != Mode::Semantic {
-        sync(&mut db)?;
-        literal = current_in_order(&db, keyword_matches(&db, query, mode == Mode::Literal)?)?;
+        literal = literal_arm(&mut dbs, query, mode == Mode::Literal)?;
     }
 
     let mut semantic = Vec::new();
     let mut recall: Option<Recall> = None;
     if mode != Mode::Literal {
-        match semantic_arm(&db, query) {
+        match semantic_arm(&dbs, query) {
             Ok((hits, assessed)) => {
                 semantic = hits;
                 if assessed.reliability == "unreliable" {
@@ -329,11 +338,19 @@ pub(super) fn search(memory: &Hippocampus, query: &str, limit: usize, mode: Mode
     }
 
     let fused = fuse(semantic, literal, limit);
+    let find_record = |wanted: &str| -> Result<Option<(Record, String)>> {
+        for db in &dbs {
+            if let Some(record) = get_record(db, wanted)? {
+                return Ok(Some((record, created_at(db, wanted)?)));
+            }
+        }
+        Ok(None)
+    };
     // Provenance for every episode offered, checked in one archive pass.
     let mut records = Vec::new();
     for (id, origin, _, _, _) in &fused {
         for wanted in [id, origin] {
-            if let Some(record) = get_record(&db, wanted)? {
+            if let Some((record, _)) = find_record(wanted)? {
                 records.push(record);
             }
         }
@@ -342,10 +359,10 @@ pub(super) fn search(memory: &Hippocampus, query: &str, limit: usize, mode: Mode
 
     let mut hits = Vec::new();
     for (id, origin, match_type, rank_score, cosine) in fused {
-        let Some(record) = get_record(&db, &id)? else { continue };
+        let Some((record, created)) = find_record(&id)? else { continue };
         hits.push(Found {
             when: when.get(&id).cloned(),
-            created_at: created_at(&db, &id)?,
+            created_at: created,
             outcome: record.value["outcome"].as_str().unwrap_or("").to_owned(),
             title: head(record.value["title"].as_str().unwrap_or(""), 240),
             summary: short_summary(&record.value),
@@ -390,21 +407,33 @@ pub(super) fn search(memory: &Hippocampus, query: &str, limit: usize, mode: Mode
     Ok(found)
 }
 
-/// The cosine arm: embed the query, then rank the cue vectors. Returns the
-/// candidates and how much of the store they could have come from.
+/// The cosine arm: embed the query once, then rank cue vectors across all active
+/// episode stores. Returns the candidates and how much of the stores they could
+/// have come from.
 /// A candidate from the cosine arm: its id, its cue, its similarity.
 type Scored = (String, String, f32);
 
-fn semantic_arm(db: &Connection, query: &str) -> Result<(Vec<Scored>, Recall)> {
+fn semantic_arm(dbs: &[Connection], query: &str) -> Result<(Vec<Scored>, Recall)> {
     let embedder = EpisodeEmbedder::new()?;
     let fp = fingerprint(&embedder);
-    let episodes: i64 = db.query_row("SELECT count(*) FROM consolidated_episodes", [], |r| r.get(0))?;
-    let embedded: i64 =
-        db.query_row("SELECT count(*) FROM episode_cue_vectors WHERE fingerprint=?1", [&fp], |r| r.get(0))?;
+    let mut episodes = 0i64;
+    let mut embedded = 0i64;
+    for db in dbs {
+        episodes += db.query_row("SELECT count(*) FROM consolidated_episodes", [], |r| r.get::<_, i64>(0))?;
+        embedded += db.query_row(
+            "SELECT count(*) FROM episode_cue_vectors WHERE fingerprint=?1",
+            [&fp],
+            |r| r.get::<_, i64>(0),
+        )?;
+    }
     let vector = embedder.encode(crate::archive::truncate_for_embedding(query), true)?;
     // No bar: the agent asked, so the best matches are shown with their cosine
     // rather than cut at a threshold meant for unasked reminders.
-    let hits = rank(db, &vector, &fp, -1.0, &BTreeSet::new())?;
+    let mut hits = Vec::new();
+    for db in dbs {
+        hits.extend(rank(db, &vector, &fp, -1.0, &BTreeSet::new())?);
+    }
+    hits.sort_by(|a, b| b.cosine.total_cmp(&a.cosine).then_with(|| a.id.cmp(&b.id)));
     Ok((
         hits.into_iter().take(POOL).map(|hit| (hit.id, hit.matched_episode_id, hit.cosine)).collect(),
         assess(episodes, embedded, Mode::Hybrid),

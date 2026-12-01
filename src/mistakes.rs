@@ -674,7 +674,7 @@ impl Book {
     pub fn log_with(&self, call: &CallRef, note: &str, weakness: Option<String>, options: LogOptions) -> Result<(Record, Launch)> {
         let note = note.trim();
         if note.is_empty() {
-            return Err("a note is required: one sentence saying what was wrong".into());
+            return Err("a note is required: one sentence on the mistake".into());
         }
         // Under the lock retention also takes, so the call cannot be pruned
         // between this check and the record that names it.
@@ -1707,7 +1707,7 @@ impl Filter {
     }
 }
 
-pub const USAGE: &str = "usage: /mistake [@k] [--weakness wk-NNNN] <what was wrong> · /mistake calls · \
+pub const USAGE: &str = "usage: /mistake [@k] [--weakness wk-NNNN] <note> · /mistake calls · \
     /mistake list [open|waiting|pending|ready|needs_edit|failed|approved|discarded|all] · /mistake view [n] · \
     /mistake reopen <n>";
 
@@ -1769,7 +1769,7 @@ pub fn parse(input: &str) -> Option<std::result::Result<Parsed, String>> {
     }
     let note = remaining.trim();
     if note.is_empty() {
-        return Some(Err(format!("a note is required: one sentence saying what was wrong. {USAGE}")));
+        return Some(Err(format!("a note is required: one sentence on the mistake. {USAGE}")));
     }
     // A logged mistake is permanent (it can be discarded, not deleted), so a
     // mistyped subcommand must not become one: a note is a sentence, and one
@@ -1784,7 +1784,7 @@ pub fn parse(input: &str) -> Option<std::result::Result<Parsed, String>> {
     }
     if words.len() < 3 {
         return Some(Err(format!(
-            "{note:?} was not logged: the note says what was wrong, in a sentence of at least three words"
+            "{note:?} was not logged: the note is a sentence of at least three words on the mistake"
         )));
     }
     Some(Ok(Parsed::Flag { call, weakness, note: note.to_owned() }))

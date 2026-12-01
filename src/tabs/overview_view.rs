@@ -831,7 +831,7 @@ mcp.json lists the MCP servers s0ma connects to, in the mcpServers shape Claude 
   \"notes\": { \"command\": \"npx\", \"args\": [\"-y\", \"@modelcontextprotocol/server-filesystem\", \"/home/operator/notes\"] }
   \"remote\": { \"type\": \"http\", \"url\": \"https://example.com/mcp\", \"headers\": { \"Authorization\": \"Bearer ${EXAMPLE_TOKEN}\" } }
 A command runs inside s0ma's VM (its paths are the VM's) unless it says \"location\": \"host\". ${VAR} reads s0ma's environment, so a secret need not sit in the file. \"tools\" or \"exclude_tools\" pick which tools s0ma sees.
-e edits it, a adds a server's block to fill in: what you save is checked, written, and MCP reloaded.";
+e edits it, a adds a server's block to fill in. A save is checked, written, and MCP reloaded.";
 
 /// The block `a` puts in, for the operator to fill.
 const NEW_SERVER: &str = "\"command\": \"npx\",\n      \"args\": [\"-y\", \"package-name\"]";

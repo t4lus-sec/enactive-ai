@@ -855,7 +855,9 @@ has unfinished input there, has taken control of it (Ctrl+\\), or something is r
 lane beside it (main-s0ma) instead: you never type over him. A shell the operator set to confirm (or /pair on) shows \
 him your command first: he runs it with Enter, may edit it (the result says so), or declines it. A command that waits \
 for keyboard input returns early with waiting_for_input: the operator can answer it, or you can with shell_type; its \
-result arrives later as an event, as does one still waiting for the operator's Enter after ten minutes. Use \
+result arrives later as an event, as does one still waiting for the operator's Enter after ten minutes. The operator \
+can also send a command you are waiting on to the background (it returns moved_to_background): it goes on in its \
+shell, you are free for him, and its result arrives later as an event. Use \
 shell_type, shell_key and shell_read for interactive programs and long-running foreground processes; shell_read says \
 what the operator typed since you last looked. Open a shell of your own with shell_open for a separate piece of \
 work, and close it when done. Subagents each work in a shell of their own. The shells and their purposes are in the \

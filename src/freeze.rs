@@ -91,7 +91,7 @@ pub fn take_note() -> Option<String> {
         return None;
     }
     let (path, _) = written.take()?;
-    Some(format!("[freeze] the screen stopped answering for a while; what each thread was doing is in {}", path.display()))
+    Some(format!("[freeze] the screen stopped answering for a while; each thread's state is in {}", path.display()))
 }
 
 fn write(stalled: u64) -> Option<PathBuf> {

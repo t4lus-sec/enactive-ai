@@ -1,17 +1,21 @@
-//! Durable structured episodes. Only sleep integration can stage them; no runtime recall.
+//! Durable structured episodes consolidated during sleep.
 //!
-//! Integration works on a set. When a pass opens, the set holds every episode
-//! proposal its batches made (handles `b<batch>.<n>`) and every episode earlier
-//! passes kept, and each stays as it is unless the model changes it. Changes
-//! come as small operations (edit some fields, replace several with one, add,
-//! drop), each checked and applied on its own: a bad one is named in the result
-//! with its problem and changes nothing, and the others stand. So the model
-//! writes only what it changes, and a mistake costs one operation, not the set.
+//! Batch workers extract candidate episodes with validated `source_event_ids`.
+//! Sleep then clusters overlapping proposals deterministically in Rust:
+//! singletons commit directly with zero extra model calls, while overlapping
+//! clusters run bounded parallel `low`-effort merge calls before transactional
+//! commit into `consolidated_episodes`.
+
 use super::*;
 use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Maximum episodes merged in a single worker call.
+const MAX_CLUSTER_SIZE: usize = 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,7 +33,8 @@ pub(super) struct Episode {
     #[serde(default)]
     pub supersedes: Vec<String>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Outcome {
     Resolved,
@@ -40,86 +45,33 @@ pub(super) enum Outcome {
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+
 fn episode_digest(episode: &Episode) -> String {
     digest(&serde_json::to_vec(episode).expect("episode serialization"))
 }
+
 pub(super) fn schema() -> serde_json::Value {
-    json!({"type":"object","additionalProperties":false,"properties":{
-        "title":{"type":"string"},"situation":{"type":"string"},
-        "cues":{"type":"array","items":{"type":"string"}},
-        "uncertainty":{"type":"string"},
-        "outcome":{"type":"string","enum":["resolved","unresolved","false_lead"]},
-        "resolution":{"type":"string"},"lesson":{"type":["string","null"]},
-        "applicability":{"type":"string"},"limitations":{"type":"string"},
-        "source_event_ids":{"type":"array","items":{"type":"integer","minimum":0}},
-        "supersedes":{"type":"array","items":{"type":"string"}}
-    },"required":["title","situation","cues","uncertainty","outcome","resolution","lesson","applicability","limitations","source_event_ids","supersedes"]})
-}
-
-/// The operations episode_consolidate takes.
-fn operations_schema() -> serde_json::Value {
-    let mut fields = schema();
-    fields.as_object_mut().expect("episode schema").remove("required");
-    json!({"type":"object","additionalProperties":false,"properties":{
-        "operations":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{
-            "episode":schema(),
-            "replace":{"type":"array","items":{"type":"string"},
-                "description":"With episode: the handles it merges or rewrites; they leave the set."},
-            "edit":{"type":"string","description":"With fields: the handle of the episode to change."},
-            "fields":fields,
-            "drop":{"type":"array","items":{"type":"string"},"description":"With reason: handles to remove."},
-            "reason":{"type":"string"}
-        }}}
-    },"required":["operations"]})
-}
-
-const OPERATIONS: &str = "Each operation is one of: {\"edit\": handle, \"fields\": {only the fields that change}}; \
-    {\"replace\": [handles], \"episode\": one full episode} to merge or rewrite them as one; {\"episode\": a full \
-    episode} to add one the proposals missed; {\"drop\": [handles], \"reason\": why} for duplicates and unsupported \
-    ones. Operations are checked and applied one by one, in order. The result lists each by index: a failed one \
-    changed nothing and only it needs resending, corrected. Calls add up; nothing is written until integration \
-    finishes. Source event IDs must come from this window; supersedes names only an existing durable episode ID \
-    (ep_…), never a handle.";
-
-pub(super) fn tool() -> llm::ToolDefinition {
-    llm::ToolDefinition::function(
-        "episode_consolidate",
-        format!(
-            "Change this sleep window's set of durable episodes. Every episode proposal in the batch digests \
-             (handle b<batch>.<n>) is already in the set and is kept unchanged unless an operation here changes \
-             it, so send only changes, never correct proposals again. {OPERATIONS} This is storage only, not \
-             recall; after a committed retry the original receipt is retained."
-        ),
-        operations_schema(),
-    )
-}
-
-/// The tool in an integration done in passes: the set also holds what earlier
-/// passes kept.
-pub(super) fn pass_tool() -> llm::ToolDefinition {
-    llm::ToolDefinition::function(
-        "episode_consolidate",
-        format!(
-            "Change the set of durable episodes. The set holds every episode proposal in THIS pass's batch \
-             digests (handle b<batch>.<n>) and every episode earlier passes kept (handles listed in the prompt); \
-             each is kept unchanged unless an operation here changes it, so send only changes, never correct \
-             ones again. {OPERATIONS} After the last pass, every pass's set is committed together."
-        ),
-        operations_schema(),
-    )
-}
-
-/// Reads one episode of the set, or lists this pass's part of it.
-pub(super) fn staged_get_tool() -> llm::ToolDefinition {
-    llm::ToolDefinition::function(
-        "sleep_staged_get",
-        "Read one episode of the current set in full by its handle (a proposal b<batch>.<n>, a staged_N, or an \
-         earlier pass's handle), before editing or merging it. With search (words), find episodes earlier \
-         passes kept, older ones the prompt does not list among them. With neither, list this pass's part of \
-         the set: its proposals and the episodes added, edited or dropped so far.",
-        json!({"type":"object","additionalProperties":false,"properties":{
-            "handle":{"type":"string"},"search":{"type":"string"}}}),
-    )
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "title": {"type": "string"},
+            "situation": {"type": "string"},
+            "cues": {"type": "array", "items": {"type": "string"}},
+            "uncertainty": {"type": "string"},
+            "outcome": {"type": "string", "enum": ["resolved", "unresolved", "false_lead"]},
+            "resolution": {"type": "string"},
+            "lesson": {"type": ["string", "null"]},
+            "applicability": {"type": "string"},
+            "limitations": {"type": "string"},
+            "source_event_ids": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+            "supersedes": {"type": "array", "items": {"type": "string"}}
+        },
+        "required": [
+            "title", "situation", "cues", "uncertainty", "outcome", "resolution",
+            "lesson", "applicability", "limitations", "source_event_ids", "supersedes"
+        ]
+    })
 }
 
 /// What is wrong with `episode`, said so that it can be fixed; None if nothing.
@@ -140,7 +92,10 @@ fn problem(episode: &Episode, allowed: Option<&BTreeSet<u64>>) -> Option<String>
         }
     }
     if episode.title.len() > 240 {
-        return Some(format!("title is {} bytes; at most 240", episode.title.len()));
+        return Some(format!(
+            "title is {} bytes; at most 240",
+            episode.title.len()
+        ));
     }
     if episode.cues.is_empty() {
         return Some("cues is empty; give 1 to 16".into());
@@ -157,7 +112,9 @@ fn problem(episode: &Episode, allowed: Option<&BTreeSet<u64>>) -> Option<String>
         }
     }
     match &episode.lesson {
-        Some(lesson) if lesson.trim().is_empty() => return Some("lesson is empty; use null for none".into()),
+        Some(lesson) if lesson.trim().is_empty() => {
+            return Some("lesson is empty; use null for none".into());
+        }
         Some(lesson) if lesson.len() > 12_000 => {
             return Some(format!("lesson is {} bytes; at most 12000", lesson.len()));
         }
@@ -173,11 +130,25 @@ fn problem(episode: &Episode, allowed: Option<&BTreeSet<u64>>) -> Option<String>
         }
     }
     if let Some(allowed) = allowed {
-        let outside: Vec<String> = unique.difference(allowed).map(|id| format!("#{id}")).collect();
+        let outside: Vec<String> = unique
+            .difference(allowed)
+            .map(|id| format!("#{id}"))
+            .collect();
         if !outside.is_empty() {
-            let shown = outside.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
-            let more = if outside.len() > 5 { format!(" and {} more", outside.len() - 5) } else { String::new() };
-            return Some(format!("source_event_ids {shown}{more} are not in this sleep window"));
+            let shown = outside
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let more = if outside.len() > 5 {
+                format!(" and {} more", outside.len() - 5)
+            } else {
+                String::new()
+            };
+            return Some(format!(
+                "source_event_ids {shown}{more} are not in this sleep window"
+            ));
         }
     }
     let mut links = BTreeSet::new();
@@ -197,6 +168,7 @@ pub(super) fn validate(episodes: &[Episode], allowed: Option<&BTreeSet<u64>>) ->
     }
     Ok(())
 }
+
 fn connect(path: &Path) -> Result<Connection> {
     let db = Connection::open(path)?;
     db.busy_timeout(std::time::Duration::from_secs(10))?;
@@ -217,258 +189,54 @@ fn connect(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 
-/// What earlier integration passes kept, carried to the next pass and saved
-/// with each pass's receipt so a resumed sleep picks up where it stopped.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(super) struct Kept {
-    /// (handle, episode), in set order.
-    pub episodes: Vec<(String, Episode)>,
-    /// Why passes that kept nothing of their own kept nothing.
-    pub empty_reasons: Vec<String>,
-    /// Passes closed so far.
-    pub passes: usize,
-    next_handle: usize,
+fn token_set(episode: &Episode) -> BTreeSet<String> {
+    let mut text = episode.title.to_ascii_lowercase();
+    for cue in &episode.cues {
+        text.push(' ');
+        text.push_str(&cue.to_ascii_lowercase());
+    }
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn lexical_overlap(a: &BTreeSet<String>, b: &BTreeSet<String>) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let shared = a.intersection(b).count();
+    if shared < 3 {
+        return false;
+    }
+    let union = a.len() + b.len() - shared;
+    shared * 5 >= union * 3
 }
 
 /// One batch worker's episode proposal.
 struct Proposal {
-    batch: usize,
     handle: String,
     episode: Episode,
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Origin {
-    /// Kept by an earlier pass.
-    Earlier,
-    /// A proposal of this pass's batches.
-    Proposal,
-    /// Added or merged by this pass.
-    New,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Entry {
-    handle: String,
-    origin: Origin,
-    /// Edited in this pass.
-    changed: bool,
-    episode: Episode,
-}
-
-/// The set while a pass is open. Serialized into the integration journal after
-/// every change, so a sleep stopped mid-pass resumes with it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Pool {
-    /// The batches whose proposals it opened with: `start..end`.
-    batches: (usize, usize),
-    entries: Vec<Entry>,
-    /// A proposal identical to an earlier entry, and that entry's handle.
-    aliases: BTreeMap<String, String>,
-    /// "handles: reason", in order.
-    drops: Vec<String>,
-    next_handle: usize,
-}
-
-impl Pool {
-    fn position(&self, handle: &str) -> std::result::Result<usize, String> {
-        if let Some(index) = self.entries.iter().position(|entry| entry.handle == handle) {
-            return Ok(index);
-        }
-        if let Some(same) = self.aliases.get(handle) {
-            return Err(if self.entries.iter().any(|entry| entry.handle == *same) {
-                format!("{handle} is identical to {same}, which stands for both: use {same}")
-            } else {
-                format!("{handle} is identical to {same}, which is no longer in the set")
-            });
-        }
-        if self.drops.iter().any(|drop| drop.split(':').next().is_some_and(|handles| handles.split(", ").any(|h| h == handle))) {
-            return Err(format!("{handle} is no longer in the set (dropped earlier)"));
-        }
-        Err(format!("{handle} is not in the set (gone after a replace, or never there)"))
-    }
-
-    /// Positions of `handles`, all in the set and each named once.
-    fn positions(&self, handles: &[String]) -> std::result::Result<Vec<usize>, String> {
-        let mut seen = BTreeSet::new();
-        let mut positions = Vec::new();
-        for handle in handles {
-            if !seen.insert(handle) {
-                return Err(format!("{handle} is named twice"));
-            }
-            positions.push(self.position(handle)?);
-        }
-        Ok(positions)
-    }
-
-    fn summary(&self) -> serde_json::Value {
-        let count = |test: &dyn Fn(&Entry) -> bool| self.entries.iter().filter(|entry| test(entry)).count();
-        json!({
-            "episodes": self.entries.len(),
-            "from_earlier_passes": count(&|entry| entry.origin == Origin::Earlier),
-            "proposals_unchanged": count(&|entry| entry.origin == Origin::Proposal && !entry.changed),
-            "edited": count(&|entry| entry.changed),
-            "added_or_merged": count(&|entry| entry.origin == Origin::New),
-            "drops": self.drops.len(),
-        })
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Operation {
-    episode: Option<Episode>,
-    replace: Option<Vec<String>>,
-    edit: Option<String>,
-    fields: Option<serde_json::Map<String, serde_json::Value>>,
-    drop: Option<Vec<String>>,
-    reason: Option<String>,
-}
-
-const SHAPES: &str = "an operation is exactly one of {\"episode\"} (add), {\"replace\", \"episode\"}, \
-    {\"edit\", \"fields\"} or {\"drop\", \"reason\"}";
-
-/// The checks one episode must pass to enter the set.
-struct Checks<'a> {
-    allowed: &'a BTreeSet<u64>,
-    path: &'a Path,
-    db: Option<Connection>,
-}
-
-impl Checks<'_> {
-    fn check(&mut self, episode: &Episode) -> std::result::Result<(), String> {
-        if let Some(problem) = problem(episode, Some(self.allowed)) {
-            return Err(problem);
-        }
-        for id in &episode.supersedes {
-            if !id.starts_with("ep_") {
-                return Err(format!(
-                    "supersedes names {id}, which is not a durable episode ID; supersedes takes only an existing ep_… ID, never a handle"
-                ));
-            }
-            if self.db.is_none() {
-                self.db = Some(connect(self.path).map_err(|e| e.to_string())?);
-            }
-            let exists: bool = self
-                .db
-                .as_ref()
-                .expect("connected above")
-                .query_row("SELECT EXISTS(SELECT 1 FROM consolidated_episodes WHERE id=?1)", [id], |r| r.get(0))
-                .map_err(|e| e.to_string())?;
-            if !exists {
-                return Err(format!("supersedes names {id}, which is not an existing durable episode"));
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Apply one operation to `pool`; on an error nothing changed.
-fn apply(pool: &mut Pool, value: serde_json::Value, checks: &mut Checks) -> std::result::Result<serde_json::Value, String> {
-    let operation: Operation = serde_json::from_value(value).map_err(|e| format!("{e}; {SHAPES}"))?;
-    match operation {
-        // A reason given with a replace or an edit is welcome and ignored.
-        Operation { episode: Some(episode), replace, edit: None, fields: None, drop: None, reason: _ } => {
-            let replace = replace.unwrap_or_default();
-            let mut positions = pool.positions(&replace)?;
-            checks.check(&episode)?;
-            pool.next_handle += 1;
-            let handle = format!("staged_{}", pool.next_handle);
-            // The merged episode takes the place of the first it replaces.
-            let at = positions.iter().min().copied().unwrap_or(pool.entries.len());
-            positions.sort_unstable();
-            for position in positions.iter().rev() {
-                pool.entries.remove(*position);
-            }
-            pool.entries.insert(at.min(pool.entries.len()), Entry { handle: handle.clone(), origin: Origin::New, changed: false, episode });
-            Ok(if replace.is_empty() { json!({"added":handle}) } else { json!({"handle":handle,"replaced":replace}) })
-        }
-        Operation { episode: None, replace: None, edit: Some(handle), fields: Some(fields), drop: None, reason: _ } => {
-            if fields.is_empty() {
-                return Err("fields is empty: name the fields that change".into());
-            }
-            let position = pool.position(&handle)?;
-            let mut record = serde_json::to_value(&pool.entries[position].episode).map_err(|e| e.to_string())?;
-            let record_fields = record.as_object_mut().expect("an episode is an object");
-            for (name, value) in &fields {
-                if !record_fields.contains_key(name) {
-                    return Err(format!("fields: {name} is not an episode field"));
-                }
-                record_fields.insert(name.clone(), value.clone());
-            }
-            let episode: Episode = serde_json::from_value(record).map_err(|e| format!("fields: {e}"))?;
-            checks.check(&episode)?;
-            let entry = &mut pool.entries[position];
-            entry.episode = episode;
-            entry.changed = true;
-            Ok(json!({"edited":handle,"fields":fields.keys().collect::<Vec<_>>()}))
-        }
-        Operation { episode: None, replace: None, edit: None, fields: None, drop: Some(drop), reason: Some(reason) } => {
-            if reason.trim().is_empty() {
-                return Err("reason is empty".into());
-            }
-            if drop.is_empty() {
-                return Err("drop names no handles".into());
-            }
-            let mut positions = pool.positions(&drop)?;
-            positions.sort_unstable();
-            for position in positions.iter().rev() {
-                pool.entries.remove(*position);
-            }
-            let reason: String = reason.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect();
-            pool.drops.push(format!("{}: {reason}", drop.join(", ")));
-            Ok(json!({"dropped":drop}))
-        }
-        other => {
-            let given: Vec<&str> = [
-                ("episode", other.episode.is_some()),
-                ("replace", other.replace.is_some()),
-                ("edit", other.edit.is_some()),
-                ("fields", other.fields.is_some()),
-                ("drop", other.drop.is_some()),
-                ("reason", other.reason.is_some()),
-            ]
-            .into_iter()
-            .filter_map(|(key, present)| present.then_some(key))
-            .collect();
-            Err(format!("{SHAPES}; this one has {}", if given.is_empty() { "no keys".to_owned() } else { given.join(", ") }))
-        }
-    }
-}
-
-/// One catalog line.
-fn catalog_line(handle: &str, episode: &Episode) -> String {
-    let first = episode.source_event_ids.iter().min().copied().unwrap_or(0);
-    let last = episode.source_event_ids.iter().max().copied().unwrap_or(0);
-    let outcome = match episode.outcome {
-        Outcome::Resolved => "resolved",
-        Outcome::Unresolved => "unresolved",
-        Outcome::FalseLead => "false_lead",
-    };
-    let cue: String = episode.cues.first().map(|c| c.chars().take(120).collect()).unwrap_or_default();
-    format!("{handle} [{outcome}] {} (events #{first}–#{last}; cue: {cue})", episode.title)
-}
-
-/// Most episodes `sleep_staged_get`'s search lists.
-const SEARCH_HITS: usize = 20;
-
-/// Most groups `likely_duplicates` lists.
-const DUPLICATE_GROUPS: usize = 60;
 
 pub(super) struct Session {
     path: PathBuf,
     key: String,
     sources: BTreeMap<u64, String>,
     proposals: Vec<Proposal>,
-    /// The set while a pass is open.
-    pool: Option<Pool>,
+    staged: Option<(Vec<Episode>, Option<String>)>,
     committed: Option<Vec<String>>,
-    /// What the closed passes kept. A single-pass integration is one pass.
-    kept: Kept,
 }
+
 impl Session {
+    #[allow(dead_code)]
     pub fn new(memory: &Hippocampus, input: &SleepInput) -> Result<Self> {
+        // Use the existing SQLite archive sidecar, with independent durable tables.
+        let path = memory.archive_path().with_extension("semantic.sqlite3");
+        Self::new_at(path, input)
+    }
+
+    pub fn new_at(path: PathBuf, input: &SleepInput) -> Result<Self> {
         let sources = input
             .source_events
             .iter()
@@ -486,13 +254,12 @@ impl Session {
                 ))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
-        // Use the existing SQLite archive sidecar, with independent durable tables.
-        let path = memory.archive_path().with_extension("semantic.sqlite3");
         // A prompt/schema-plan change may rerun batches, but must not duplicate
         // a previously committed source window. Actual source edits change this key.
         let key = digest(&serde_json::to_vec(&("episode-window-v1", &sources))?);
         Self::open(path, &key, sources)
     }
+
     fn open(path: PathBuf, key: &str, sources: BTreeMap<u64, String>) -> Result<Self> {
         let db = connect(&path)?;
         let receipt: Option<String> = db
@@ -507,22 +274,27 @@ impl Session {
             key: key.into(),
             sources,
             proposals: Vec::new(),
-            pool: None,
+            staged: None,
             committed: receipt.map(|s| serde_json::from_str(&s)).transpose()?,
-            kept: Kept::default(),
         })
     }
 
     /// Register batch `batch`'s (0-based) next proposal; returns its handle,
     /// `b<batch + 1>.<n>`.
     pub fn register_proposal(&mut self, batch: usize, episode: Episode) -> Result<String> {
-        validate(
-            std::slice::from_ref(&episode),
-            Some(&self.sources.keys().copied().collect()),
-        )?;
-        let n = self.proposals.iter().filter(|proposal| proposal.batch == batch).count() + 1;
-        let handle = format!("b{}.{n}", batch + 1);
-        self.proposals.push(Proposal { batch, handle: handle.clone(), episode });
+        validate(std::slice::from_ref(&episode), Some(&self.allowed_events()))?;
+        let prefix = format!("b{}.", batch + 1);
+        let n = self
+            .proposals
+            .iter()
+            .filter(|proposal| proposal.handle.starts_with(&prefix))
+            .count()
+            + 1;
+        let handle = format!("{prefix}{n}");
+        self.proposals.push(Proposal {
+            handle: handle.clone(),
+            episode,
+        });
         Ok(handle)
     }
 
@@ -532,330 +304,154 @@ impl Session {
         self.committed.is_some()
     }
 
-    /// Open a pass over batches `batches` (0-based): its set is what earlier
-    /// passes kept, then those batches' proposals. A proposal identical to an
-    /// entry already there is not added twice.
-    ///
-    /// Opened the same way on a window already committed, so the pass's prompt
-    /// (which lists likely duplicates from it) is the same as before the
-    /// commit and its journal still matches; operations there change nothing.
-    pub fn open_pass(&mut self, batches: std::ops::Range<usize>) {
-        let mut seen = BTreeSet::new();
-        let mut first: BTreeMap<String, String> = BTreeMap::new();
-        let mut entries = Vec::new();
-        let mut aliases = BTreeMap::new();
-        let earlier = self.kept.episodes.iter().map(|(handle, episode)| (handle, episode, Origin::Earlier));
-        let proposals = self
-            .proposals
-            .iter()
-            .filter(|proposal| batches.contains(&proposal.batch))
-            .map(|proposal| (&proposal.handle, &proposal.episode, Origin::Proposal));
-        for (handle, episode, origin) in earlier.chain(proposals) {
-            let digest = episode_digest(episode);
-            if seen.insert(digest.clone()) {
-                first.insert(digest, handle.clone());
-                entries.push(Entry { handle: handle.clone(), origin, changed: false, episode: episode.clone() });
-            } else {
-                aliases.insert(handle.clone(), first[&digest].clone());
-            }
-        }
-        self.pool = Some(Pool {
-            batches: (batches.start, batches.end),
-            entries,
-            aliases,
-            drops: Vec::new(),
-            next_handle: self.kept.next_handle,
-        });
-    }
-
-    /// episode_consolidate: apply each operation on its own and say how each went.
-    pub fn operate(&mut self, arguments: &str) -> Result<String> {
-        if let Some(ids) = &self.committed {
-            return Ok(json!({"ok":true,"already_committed":true,"episode_ids":ids}).to_string());
-        }
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Call {
-            operations: Vec<serde_json::Value>,
-        }
-        let call: Call = serde_json::from_str(arguments)
-            .map_err(|e| format!("the arguments must be {{\"operations\": [...]}}: {e}"))?;
-        let pool = self.pool.as_mut().ok_or("no integration pass is open")?;
-        let allowed: BTreeSet<u64> = self.sources.keys().copied().collect();
-        let mut checks = Checks { allowed: &allowed, path: &self.path, db: None };
-        let mut results = Vec::new();
-        let mut failed = 0;
-        for (index, value) in call.operations.into_iter().enumerate() {
-            match apply(pool, value, &mut checks) {
-                Ok(mut result) => {
-                    result["index"] = index.into();
-                    result["ok"] = true.into();
-                    results.push(result);
-                }
-                Err(error) => {
-                    failed += 1;
-                    results.push(json!({"index":index,"ok":false,"error":error}));
-                }
-            }
-        }
-        let note = if failed > 0 {
-            "The operations marked ok are applied. Resend only the failed ones, corrected."
-        } else if results.is_empty() {
-            "No operations: the set is unchanged."
-        } else {
-            "Applied. Proposals no operation names stay as they are; nothing is written until integration finishes."
-        };
-        Ok(json!({"ok":failed == 0,"applied":results.len() - failed,"failed":failed,"results":results,
-            "set":pool.summary(),"note":note})
-        .to_string())
-    }
-
-    /// The open pass's set, for the integration journal.
-    pub fn pass_state(&self) -> Option<String> {
-        self.pool.as_ref().map(|pool| serde_json::to_string(pool).expect("pool serialization"))
-    }
-
-    /// Resume the open pass with the set its journal saved.
-    pub fn resume_pass(&mut self, state: &str) -> Result<()> {
-        if self.committed.is_some() {
-            return Ok(());
-        }
-        let saved: Pool = serde_json::from_str(state)?;
-        match &self.pool {
-            Some(open) if open.batches == saved.batches => {
-                self.pool = Some(saved);
-                Ok(())
-            }
-            Some(_) => Err("the journaled episode set belongs to another integration pass".into()),
-            None => Err("no integration pass is open".into()),
-        }
-    }
-
     /// The episode IDs this session committed, for the sleep manifest. Empty
     /// until `commit` has run.
     pub fn committed_ids(&self) -> Vec<String> {
         self.committed.clone().unwrap_or_default()
     }
 
-    /// End the open pass: its set is what is kept now. Returns that, for the
-    /// pass's receipt. Nothing is written.
-    pub fn close_pass(&mut self) -> Result<Kept> {
-        if self.committed.is_some() {
-            self.pool = None;
-            self.kept.passes += 1;
-            return Ok(self.kept.clone());
-        }
-        let pool = self.pool.take().ok_or("no integration pass is open")?;
-        if !pool.entries.iter().any(|entry| entry.origin != Origin::Earlier) {
-            let reason = if pool.drops.is_empty() {
-                "no episode proposals".to_owned()
-            } else {
-                pool.drops.join("; ").chars().take(600).collect()
-            };
-            self.kept.empty_reasons.push(format!("pass {}: {reason}", self.kept.passes + 1));
-        }
+    pub fn allowed_events(&self) -> BTreeSet<u64> {
+        self.sources.keys().copied().collect()
+    }
+
+    /// Cluster deduplicated proposals into connected components of likely
+    /// duplicates/continuations: pairs sharing at least half of the smaller's
+    /// `source_event_ids` OR strong lexical title+cue overlap. Singletons need
+    /// no LLM merge call; oversized clusters are split to `MAX_CLUSTER_SIZE`.
+    pub fn cluster_proposals(&self) -> Vec<Vec<(String, Episode)>> {
         let mut seen = BTreeSet::new();
-        self.kept.episodes = pool
-            .entries
-            .into_iter()
-            .filter(|entry| seen.insert(episode_digest(&entry.episode)))
-            .map(|entry| (entry.handle, entry.episode))
-            .collect();
-        self.kept.next_handle = pool.next_handle;
-        self.kept.passes += 1;
-        Ok(self.kept.clone())
-    }
-
-    /// Resume after closed passes: what they kept, from the last one's receipt.
-    pub fn restore(&mut self, kept: Kept) {
-        self.kept = kept;
-        self.pool = None;
-    }
-
-    /// One line per episode earlier passes kept, for the next pass's prompt:
-    /// the latest `most`, and how to find the older ones.
-    pub fn kept_catalog(&self, most: usize) -> String {
-        let all = &self.kept.episodes;
-        let skipped = all.len().saturating_sub(most);
-        let mut lines: Vec<String> = Vec::new();
-        if skipped > 0 {
-            lines.push(format!(
-                "({skipped} older ones are not listed: find them with sleep_staged_get {{\"search\": \"words\"}}, which matches titles, cues and lessons)"
-            ));
-        }
-        lines.extend(all[skipped..].iter().map(|(handle, episode)| catalog_line(handle, episode)));
-        lines.join("\n")
-    }
-
-    /// sleep_staged_get's search: earlier passes' episodes whose title, cues
-    /// or lesson hold every word, most words matched first.
-    fn search_kept(&self, query: &str) -> Vec<String> {
-        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-        if words.is_empty() {
-            return Vec::new();
-        }
-        let text = |episode: &Episode| {
-            let mut text = episode.title.to_lowercase();
-            for cue in &episode.cues {
-                text.push(' ');
-                text.push_str(&cue.to_lowercase());
-            }
-            if let Some(lesson) = &episode.lesson {
-                text.push(' ');
-                text.push_str(&lesson.to_lowercase());
-            }
-            text
-        };
-        let entries: Vec<(&str, &Episode)> = match &self.pool {
-            Some(pool) => pool.entries.iter().filter(|entry| entry.origin == Origin::Earlier).map(|entry| (entry.handle.as_str(), &entry.episode)).collect(),
-            None => self.kept.episodes.iter().map(|(handle, episode)| (handle.as_str(), episode)).collect(),
-        };
-        let mut hits: Vec<(usize, String)> = entries
-            .into_iter()
-            .filter_map(|(handle, episode)| {
-                let text = text(episode);
-                let matched = words.iter().filter(|word| text.contains(word.as_str())).count();
-                (matched > 0).then(|| (matched, catalog_line(handle, episode)))
-            })
-            .collect();
-        hits.sort_by_key(|(matched, _)| std::cmp::Reverse(*matched));
-        hits.into_iter().take(SEARCH_HITS).map(|(_, line)| line).collect()
-    }
-
-    /// Groups in the open set that likely tell one experience twice: entries
-    /// that cite largely the same source events (at least half of the smaller
-    /// one's), at least one of each pair from this pass. Found by code, so the
-    /// model does not have to compare every pair itself. Empty when none.
-    pub fn likely_duplicates(&self) -> String {
-        let Some(pool) = &self.pool else {
-            return String::new();
-        };
-        let entries = &pool.entries;
-        let mut by_event: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-        for (index, entry) in entries.iter().enumerate() {
-            for id in &entry.episode.source_event_ids {
-                by_event.entry(*id).or_default().push(index);
+        let mut unique: Vec<(String, Episode)> = Vec::new();
+        for proposal in &self.proposals {
+            if seen.insert(episode_digest(&proposal.episode)) {
+                unique.push((proposal.handle.clone(), proposal.episode.clone()));
             }
         }
-        let mut shared: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-        for list in by_event.values() {
-            for (i, &a) in list.iter().enumerate() {
-                for &b in &list[i + 1..] {
-                    if entries[a].origin != Origin::Earlier || entries[b].origin != Origin::Earlier {
-                        *shared.entry((a, b)).or_default() += 1;
-                    }
-                }
-            }
+        let n = unique.len();
+        if n <= 1 {
+            return if unique.is_empty() {
+                Vec::new()
+            } else {
+                vec![unique]
+            };
         }
-        let mut parent: Vec<usize> = (0..entries.len()).collect();
-        fn root(parent: &mut [usize], mut i: usize) -> usize {
+
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find_root(parent: &mut [usize], mut i: usize) -> usize {
             while parent[i] != i {
                 parent[i] = parent[parent[i]];
                 i = parent[i];
             }
             i
         }
-        for (&(a, b), &count) in &shared {
-            let smaller = entries[a].episode.source_event_ids.len().min(entries[b].episode.source_event_ids.len());
-            if count * 2 >= smaller.max(1) {
-                let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
+        let union = |parent: &mut [usize], a: usize, b: usize| {
+            let ra = find_root(parent, a);
+            let rb = find_root(parent, b);
+            if ra != rb {
                 parent[ra.max(rb)] = ra.min(rb);
             }
+        };
+
+        // 1. Overlapping source_event_ids (same rule as earlier likely_duplicates).
+        let mut by_event: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        for (idx, (_, ep)) in unique.iter().enumerate() {
+            for &id in &ep.source_event_ids {
+                by_event.entry(id).or_default().push(idx);
+            }
         }
-        let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for index in 0..entries.len() {
-            let r = root(&mut parent, index);
-            groups.entry(r).or_default().push(index);
-        }
-        let mut lines = Vec::new();
-        let groups: Vec<Vec<usize>> = groups.into_values().filter(|members| members.len() > 1).collect();
-        for members in groups.iter().take(DUPLICATE_GROUPS) {
-            let mut cited: BTreeMap<u64, usize> = BTreeMap::new();
-            for &member in members {
-                for id in &entries[member].episode.source_event_ids {
-                    *cited.entry(*id).or_default() += 1;
+        let mut shared: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        for list in by_event.values() {
+            for (i, &a) in list.iter().enumerate() {
+                for &b in &list[i + 1..] {
+                    *shared.entry((a, b)).or_default() += 1;
                 }
             }
-            let common: Vec<String> = cited.iter().filter(|(_, n)| **n > 1).map(|(id, _)| format!("#{id}")).collect();
-            let more = if common.len() > 6 { format!(" and {} more", common.len() - 6) } else { String::new() };
-            let handles: Vec<&str> = members.iter().map(|&member| entries[member].handle.as_str()).collect();
-            lines.push(format!(
-                "- {}: share events {}{more}",
-                handles.join(", "),
-                common.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
-            ));
         }
-        if groups.len() > DUPLICATE_GROUPS {
-            lines.push(format!("- … and {} more groups", groups.len() - DUPLICATE_GROUPS));
+        for (&(a, b), &count) in &shared {
+            let smaller = unique[a]
+                .1
+                .source_event_ids
+                .len()
+                .min(unique[b].1.source_event_ids.len());
+            if count * 2 >= smaller.max(1) {
+                union(&mut parent, a, b);
+            }
         }
-        for (alias, same) in &pool.aliases {
-            lines.push(format!("- {alias} is identical to {same}; the set holds it once, as {same}"));
+
+        // 2. High title + cue lexical overlap (catches adjacent-batch retellings).
+        let tokens: Vec<BTreeSet<String>> = unique.iter().map(|(_, ep)| token_set(ep)).collect();
+        for a in 0..n {
+            for b in (a + 1)..n {
+                if find_root(&mut parent, a) != find_root(&mut parent, b)
+                    && lexical_overlap(&tokens[a], &tokens[b])
+                {
+                    union(&mut parent, a, b);
+                }
+            }
         }
-        lines.join("\n")
+
+        let mut groups: BTreeMap<usize, Vec<(String, Episode)>> = BTreeMap::new();
+        for (idx, item) in unique.into_iter().enumerate() {
+            let r = find_root(&mut parent, idx);
+            groups.entry(r).or_default().push(item);
+        }
+
+        let mut out = Vec::new();
+        for mut members in groups.into_values() {
+            while members.len() > MAX_CLUSTER_SIZE {
+                let rest = members.split_off(MAX_CLUSTER_SIZE);
+                out.push(members);
+                members = rest;
+            }
+            out.push(members);
+        }
+        out
     }
 
-    /// sleep_staged_get: one episode of the set in full, or this pass's part
-    /// of the set.
-    pub fn staged_get(&self, arguments: &str) -> Result<String> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Args {
-            handle: Option<String>,
-            search: Option<String>,
+    /// Stage the final consolidated episodes ready for transactional `commit()`.
+    pub fn stage_final(
+        &mut self,
+        episodes: Vec<Episode>,
+        empty_reason: Option<String>,
+    ) -> Result<()> {
+        if self.committed.is_some() {
+            return Ok(());
         }
-        let args: Args = serde_json::from_str(if arguments.trim().is_empty() { "{}" } else { arguments })?;
-        if let Some(query) = args.search.filter(|query| !query.trim().is_empty()) {
-            let hits = self.search_kept(&query);
-            return Ok(json!({"search":query,"earlier_passes":hits}).to_string());
-        }
-        let Some(pool) = &self.pool else {
-            let handle = args.handle.ok_or("no integration pass is open")?;
-            let (_, episode) = self
-                .kept
-                .episodes
-                .iter()
-                .find(|(kept, _)| *kept == handle)
-                .ok_or_else(|| format!("{handle} is not in the set"))?;
-            return Ok(json!({"handle":handle,"episode":episode}).to_string());
-        };
-        if let Some(handle) = args.handle {
-            let entry = &pool.entries[pool.position(&handle)?];
-            return Ok(json!({"handle":handle,"origin":entry.origin,"edited":entry.changed,"episode":entry.episode}).to_string());
-        }
-        let mut lines = Vec::new();
-        for entry in &pool.entries {
-            if entry.origin == Origin::Earlier && !entry.changed {
-                continue;
+        let allowed = self.allowed_events();
+        validate(&episodes, Some(&allowed))?;
+        let db = connect(&self.path)?;
+        let mut seen = BTreeSet::new();
+        let mut deduped = Vec::new();
+        for mut ep in episodes {
+            // Strip any supersedes entry that does not name an existing durable episode.
+            ep.supersedes.retain(|id| {
+                id.starts_with("ep_")
+                    && db
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM consolidated_episodes WHERE id=?1)",
+                            [id],
+                            |r| r.get::<_, bool>(0),
+                        )
+                        .unwrap_or(false)
+            });
+            if seen.insert(episode_digest(&ep)) {
+                deduped.push(ep);
             }
-            let mark = match (entry.origin, entry.changed) {
-                (Origin::New, _) => " (added or merged in this pass)",
-                (_, true) => " (edited)",
-                _ => "",
-            };
-            lines.push(format!("{}{mark}", catalog_line(&entry.handle, &entry.episode)));
         }
-        let unchanged = pool.entries.iter().filter(|entry| entry.origin == Origin::Earlier && !entry.changed).count();
-        Ok(json!({"this_pass":lines,"earlier_passes_unchanged":unchanged,"drops":pool.drops,"set":pool.summary()}).to_string())
+        self.staged = Some((deduped, empty_reason));
+        Ok(())
     }
 
     pub fn commit(&mut self) -> Result<Vec<String>> {
         if let Some(ids) = &self.committed {
             return Ok(ids.clone());
         }
-        if self.pool.is_some() {
-            return Err("an integration pass is still open".into());
-        }
-        if self.kept.passes == 0 {
-            return Err("episode consolidation was not staged".into());
-        }
-        let episodes: Vec<Episode> = self.kept.episodes.iter().map(|(_, episode)| episode.clone()).collect();
-        let empty_reason = episodes.is_empty().then(|| {
-            if self.kept.empty_reasons.is_empty() {
-                "no episode proposals".to_owned()
-            } else {
-                self.kept.empty_reasons.join("; ")
-            }
-        });
+        let (episodes, reason) = self
+            .staged
+            .take()
+            .ok_or("episode consolidation was not staged")?;
+        let empty_reason = episodes
+            .is_empty()
+            .then(|| reason.unwrap_or_else(|| "no episode proposals".to_owned()));
         let mut db = connect(&self.path)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let existing: Option<String> = tx
@@ -906,12 +502,7 @@ impl Session {
         let ids: Vec<_> = ids.into_iter().collect();
         tx.execute(
             "INSERT INTO episode_sleep_receipts VALUES (?1,?2,?3,?4)",
-            params![
-                self.key,
-                now,
-                serde_json::to_string(&ids)?,
-                empty_reason
-            ],
+            params![self.key, now, serde_json::to_string(&ids)?, empty_reason],
         )?;
         tx.commit()?;
         self.committed = Some(ids.clone());
@@ -923,6 +514,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
@@ -941,7 +533,11 @@ mod tests {
             Session::open(
                 self.0.join("archive.sqlite3"),
                 key,
-                BTreeMap::from([(4, "source hash".into()), (5, "other source hash".into()), (6, "third".into())]),
+                BTreeMap::from([
+                    (4, "source hash".into()),
+                    (5, "other source hash".into()),
+                    (6, "third".into()),
+                ]),
             )
             .unwrap()
         }
@@ -957,6 +553,7 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+
     fn episode() -> Episode {
         Episode {
             title: "Empty capture".into(),
@@ -972,55 +569,75 @@ mod tests {
             supersedes: vec![],
         }
     }
-    fn titled(title: &str, sources: &[u64]) -> Episode {
-        Episode { title: title.into(), source_event_ids: sources.to_vec(), ..episode() }
-    }
-    fn ops(operations: serde_json::Value) -> String {
-        json!({"operations":operations}).to_string()
-    }
-    fn run(session: &mut Session, operations: serde_json::Value) -> serde_json::Value {
-        serde_json::from_str(&session.operate(&ops(operations)).unwrap()).unwrap()
-    }
-    fn titles(session: &Session) -> Vec<String> {
-        session.pool.as_ref().unwrap().entries.iter().map(|e| format!("{} {}", e.handle, e.episode.title)).collect()
-    }
-    /// A single-pass window: the proposals, nothing changed, committed.
-    fn commit_as_proposed(session: &mut Session, episodes: Vec<Episode>) -> Vec<String> {
-        for episode in episodes {
-            session.register_proposal(0, episode).unwrap();
+
+    fn titled(title: &str, cue: &str, sources: &[u64]) -> Episode {
+        Episode {
+            title: title.into(),
+            cues: vec![cue.into()],
+            source_event_ids: sources.to_vec(),
+            ..episode()
         }
-        session.open_pass(0..1);
-        session.close_pass().unwrap();
-        session.commit().unwrap()
     }
 
     #[test]
-    fn likely_duplicates_group_entries_citing_mostly_the_same_events() {
+    fn cluster_proposals_groups_shared_events_and_keeps_unrelated_singletons() {
         let f = Fixture::new();
-        let mut s = f.session("dups");
-        s.register_proposal(0, titled("first", &[4, 5])).unwrap();
-        s.register_proposal(0, titled("unrelated", &[6])).unwrap();
-        s.register_proposal(1, titled("retold", &[5])).unwrap();
-        s.open_pass(0..2);
-        assert_eq!(s.likely_duplicates(), "- b1.1, b2.1: share events #5");
-        // Two earlier passes' episodes that overlap were already reconciled:
-        // only pairs with one from this pass are flagged.
-        let mut s = f.session("dups-earlier");
-        s.register_proposal(0, titled("kept one", &[4, 5])).unwrap();
-        s.register_proposal(0, titled("kept two", &[5])).unwrap();
-        s.open_pass(0..1);
-        run(&mut s, json!([]));
-        s.close_pass().unwrap();
-        s.register_proposal(1, titled("new", &[6])).unwrap();
-        s.open_pass(1..2);
-        assert_eq!(s.likely_duplicates(), "");
-        // One shared event of four on each side is not enough.
-        let mut s = f.session("dups-loose");
-        s.sources.extend((7..=12).map(|id| (id, format!("h{id}"))));
-        s.register_proposal(0, titled("long", &[4, 7, 8, 9])).unwrap();
-        s.register_proposal(0, titled("other", &[4, 10, 11, 12])).unwrap();
-        s.open_pass(0..1);
-        assert_eq!(s.likely_duplicates(), "");
+        let mut s = f.session("clusters");
+        s.register_proposal(0, titled("First incident", "lock held twice", &[4, 5]))
+            .unwrap();
+        s.register_proposal(0, titled("Unrelated cache", "stale page returned", &[6]))
+            .unwrap();
+        s.register_proposal(1, titled("Retold incident", "different cue text", &[5]))
+            .unwrap();
+
+        let clusters = s.cluster_proposals();
+        assert_eq!(clusters.len(), 2);
+        let merged = clusters
+            .iter()
+            .find(|c| c.len() == 2)
+            .expect("merged cluster");
+        let handles: Vec<&str> = merged.iter().map(|(h, _)| h.as_str()).collect();
+        assert_eq!(handles, vec!["b1.1", "b2.1"]);
+        let single = clusters.iter().find(|c| c.len() == 1).expect("singleton");
+        assert_eq!(single[0].0, "b1.2");
+    }
+
+    #[test]
+    fn cluster_proposals_groups_lexically_matching_adjacent_batches() {
+        let f = Fixture::new();
+        let mut s = f.session("lexical");
+        s.register_proposal(
+            0,
+            titled(
+                "Mutex deadlock in cache",
+                "worker blocked on mutex lock",
+                &[4],
+            ),
+        )
+        .unwrap();
+        s.register_proposal(
+            1,
+            titled(
+                "Mutex deadlock in cache",
+                "worker blocked on mutex lock",
+                &[5],
+            ),
+        )
+        .unwrap();
+        s.register_proposal(
+            1,
+            titled("Font rendering glitch", "glyph clipped at margin", &[6]),
+        )
+        .unwrap();
+
+        let clusters = s.cluster_proposals();
+        assert_eq!(clusters.len(), 2);
+        assert!(clusters.iter().any(|c| c.len() == 2));
+        assert!(
+            clusters
+                .iter()
+                .any(|c| c.len() == 1 && c[0].1.title.contains("Font"))
+        );
     }
 
     #[test]
@@ -1037,25 +654,28 @@ mod tests {
             }],
         };
         let mut first = Session::new(&memory, &input).unwrap();
-        commit_as_proposed(&mut first, vec![episode()]);
+        first.stage_final(vec![episode()], None).unwrap();
+        first.commit().unwrap();
         assert!(Session::new(&memory, &input).unwrap().committed());
         input.source_events[0].content = "Recorder was active".into();
         assert!(!Session::new(&memory, &input).unwrap().committed());
     }
+
     #[test]
     fn committed_retry_is_idempotent_and_preserves_unresolved_evidence() {
         let f = Fixture::new();
         let mut s = f.session("window");
-        let ids = commit_as_proposed(&mut s, vec![episode()]);
+        s.stage_final(vec![episode()], None).unwrap();
+        let ids = s.commit().unwrap();
         assert_eq!(ids.len(), 1);
         assert_eq!(s.commit().unwrap(), ids);
+
         let mut resumed = f.session("window");
         assert!(resumed.committed());
-        resumed.open_pass(0..1);
-        assert!(resumed.operate("{}").unwrap().contains("already_committed"));
-        resumed.close_pass().unwrap();
+        resumed.stage_final(vec![episode()], None).unwrap();
         assert_eq!(resumed.commit().unwrap(), ids);
         assert_eq!(f.count("consolidated_episodes"), 1);
+
         let db = connect(&f.0.join("archive.sqlite3")).unwrap();
         let (record, provenance): (String, String) = db
             .query_row(
@@ -1067,62 +687,5 @@ mod tests {
         assert!(record.contains("unresolved"));
         assert!(record.contains("\"lesson\":null"));
         assert!(provenance.contains("source hash"));
-    }
-    #[test]
-    fn a_resumed_sleep_restores_what_closed_passes_kept_and_a_journaled_set_mid_pass() {
-        let f = Fixture::new();
-        let setup = |s: &mut Session| {
-            s.register_proposal(0, titled("one", &[4])).unwrap();
-            s.register_proposal(1, titled("two", &[5])).unwrap();
-        };
-        let (kept, state) = {
-            let mut first = f.session("resume");
-            setup(&mut first);
-            first.open_pass(0..1);
-            run(&mut first, json!([{"episode":titled("added", &[6])}]));
-            let kept = first.close_pass().unwrap();
-            first.open_pass(1..2);
-            run(&mut first, json!([{"edit":"b2.1","fields":{"title":"two, edited"}}]));
-            (kept, first.pass_state().unwrap())
-        };
-        // Saved with the pass's receipt and read back after a restart.
-        let saved: Kept = serde_json::from_str(&serde_json::to_string(&kept).unwrap()).unwrap();
-        let mut resumed = f.session("resume");
-        setup(&mut resumed);
-        resumed.restore(saved);
-        assert!(resumed.kept_catalog(usize::MAX).starts_with("b1.1 "));
-        resumed.open_pass(0..1);
-        assert!(resumed.resume_pass(&state).is_err(), "another pass's set");
-        resumed.open_pass(1..2);
-        resumed.resume_pass(&state).unwrap();
-        assert_eq!(titles(&resumed), ["b1.1 one", "staged_1 added", "b2.1 two, edited"]);
-        let result = run(&mut resumed, json!([{"episode":titled("later", &[5])}]));
-        assert_eq!(result["results"][0]["added"], "staged_2", "handles continue, never reused");
-        resumed.close_pass().unwrap();
-        assert_eq!(resumed.commit().unwrap().len(), 4);
-    }
-    /// The prompt lists the latest kept episodes; the older ones are found by
-    /// search.
-    #[test]
-    fn the_catalog_lists_the_latest_and_search_finds_the_rest() {
-        let f = Fixture::new();
-        let mut s = f.session("catalog");
-        let titles = ["the lock was held twice", "a parser loops on tabs", "the cache served stale pages"];
-        for (batch, title) in titles.iter().enumerate() {
-            s.register_proposal(batch, titled(title, &[4])).unwrap();
-        }
-        for batch in 0..3 {
-            s.open_pass(batch..batch + 1);
-            s.close_pass().unwrap();
-        }
-        let catalog = s.kept_catalog(2);
-        assert!(catalog.starts_with("(1 older ones are not listed"), "{catalog}");
-        assert!(!catalog.contains("lock was held"));
-        assert!(catalog.contains("parser loops") && catalog.contains("stale pages"));
-        s.open_pass(3..3);
-        let found: serde_json::Value = serde_json::from_str(&s.staged_get(r#"{"search":"lock held"}"#).unwrap()).unwrap();
-        let hits = found["earlier_passes"].as_array().unwrap();
-        assert!(hits[0].as_str().unwrap().contains("the lock was held twice"), "{found}");
-        assert!(!hits.iter().any(|hit| hit.as_str().unwrap().contains("parser")));
     }
 }

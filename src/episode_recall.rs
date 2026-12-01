@@ -465,9 +465,10 @@ fn rerank(state: &str, hits: Vec<Hit>, settings: &Settings, judge: Judge) -> Rer
     Reranked { hits: accepted, note: None, audit: Some(audit) }
 }
 fn enabled() -> bool {
-    std::env::var("S0MA_EPISODE_RECALL")
-        .map(|s| s != "0")
-        .unwrap_or(true)
+    crate::model_config::embeddings_on()
+        && std::env::var("S0MA_EPISODE_RECALL")
+            .map(|s| s != "0")
+            .unwrap_or(true)
 }
 #[derive(Debug, Clone, PartialEq)]
 struct Settings {

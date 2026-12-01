@@ -518,8 +518,8 @@ pub fn init(data_dir: &Path, resumed: bool) {
             state.session = saved.session;
             state.jobs = saved.jobs;
         }
-        // Jobs closed while the agent was not running have nothing left to end by.
-        let open = crate::jobs::open_job().into_iter().chain(crate::jobs::held_job()).collect::<Vec<_>>();
+        // Jobs closed or paused while the agent was not running have nothing left to end by.
+        let open: Vec<String> = crate::jobs::open_job().into_iter().collect();
         state.jobs.retain(|job, _| open.contains(job));
         state.file = Some(file);
         state.end_main_first = !resumed;
@@ -553,6 +553,12 @@ pub fn job_closed(job: &str) {
     for role in SIDE_ROLES {
         Conversation::side(role).end_later();
     }
+}
+
+/// A job paused: end its cached conversation and the side calls' on the engine
+/// so nothing from the paused job stays warm in KV/disk cache.
+pub fn job_paused(job: &str) {
+    job_closed(job);
 }
 
 /// At exit: the side calls ended, and the main turn's unless the working

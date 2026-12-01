@@ -91,6 +91,11 @@ pub fn start_scheduler() {
 fn recover(store: &AuditStore) {
     let Ok(audits) = store.audits() else { return };
     for audit in audits {
+        if crate::projects::is_audit_blocked(&audit.name)
+            || audit.board.as_deref().is_some_and(crate::projects::is_board_name_blocked)
+        {
+            continue;
+        }
         let mut freed = Vec::new();
         for claim in store.claims(&audit.name).unwrap_or_default() {
             if claim.held_by.is_some() || claim.running {
@@ -135,6 +140,11 @@ fn serve(store: &AuditStore) {
     let Ok(audits) = store.audits() else { return };
     let now = chrono::Local::now();
     for audit in audits {
+        if crate::projects::is_audit_blocked(&audit.name)
+            || audit.board.as_deref().is_some_and(crate::projects::is_board_name_blocked)
+        {
+            continue;
+        }
         if !matches!(audit.status, Status::Harvesting | Status::Checking) {
             continue;
         }
@@ -351,7 +361,7 @@ pub fn prepare(store: &AuditStore, name: &str) -> std::result::Result<(), String
         })
         .map_err(err)??;
     if !audit.scope.is_empty() {
-        let slice = crate::audit::scope::map_with(&work, &audit.scope, &mut shown("slice", "the slice: what it calls out to, and what calls in"))?;
+        let slice = crate::audit::scope::map_with(&work, &audit.scope, &mut shown("slice", "the slice: its calls out, and its callers"))?;
         store
             .change(name, |a| {
                 a.slice = Some(slice.clone());
@@ -359,7 +369,7 @@ pub fn prepare(store: &AuditStore, name: &str) -> std::result::Result<(), String
             })
             .map_err(err)??;
     }
-    let sources = harvest_scan(&work, &audit.scope, &mut shown("harvest", "what the code says it does: claim words, asserts, tests, fixes"))?;
+    let sources = harvest_scan(&work, &audit.scope, &mut shown("harvest", "the code's own claims: claim words, asserts, tests, fixes"))?;
     store
         .change(name, |a| {
             a.sources = sources.clone();

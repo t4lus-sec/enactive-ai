@@ -190,8 +190,52 @@ pub fn build_budgeted(
     memory: &Hippocampus,
     checkpoint: Option<&MemoryCheckpoint>,
     projections: &ContextProjections,
+    options: &ChatOptions,
+    budget: ContextBudget,
+) -> Result<RuntimeContext, Box<dyn std::error::Error>> {
+    build_inner(
+        mode,
+        system_prompt,
+        memory,
+        checkpoint,
+        projections,
+        options,
+        budget,
+        true,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn build_for_test(
+    mode: ContextMode,
+    system_prompt: &str,
+    memory: &Hippocampus,
+    checkpoint: Option<&MemoryCheckpoint>,
+    projections: &ContextProjections,
+    options: &ChatOptions,
+) -> Result<RuntimeContext, Box<dyn std::error::Error>> {
+    build_inner(
+        mode,
+        system_prompt,
+        memory,
+        checkpoint,
+        projections,
+        options,
+        ContextBudget::default(),
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_inner(
+    mode: ContextMode,
+    system_prompt: &str,
+    memory: &Hippocampus,
+    checkpoint: Option<&MemoryCheckpoint>,
+    projections: &ContextProjections,
     _options: &ChatOptions,
     budget: ContextBudget,
+    include_skills: bool,
 ) -> Result<RuntimeContext, Box<dyn std::error::Error>> {
     let through_id = match checkpoint {
         Some(checkpoint) => checkpoint.through_event_id,
@@ -199,7 +243,15 @@ pub fn build_budgeted(
         None => 0,
     };
 
-    let recent = memory.recall_after(through_id)?;
+    let mut recent = memory.recall_after(through_id)?;
+    let job_checkpoint = crate::jobs::open_job_checkpoint();
+    if let Some((_, ref job_cp)) = job_checkpoint
+        && let Some((_, ref job_ranges)) = crate::jobs::open_job_ranges(memory.last_event_id())
+    {
+        recent.retain(|e| {
+            !(crate::jobs::in_ranges(e.id, job_ranges) && e.id <= job_cp.through_event_id)
+        });
+    }
 
     let continuity_turns = match mode {
         ContextMode::Rotated => Vec::new(),
@@ -233,10 +285,16 @@ pub fn build_budgeted(
     let checkpoint_times = checkpoint
         .map(|checkpoint| memory.times(&[checkpoint.from_event_id, checkpoint.through_event_id]))
         .unwrap_or_default();
+    let job_checkpoint_times = job_checkpoint
+        .as_ref()
+        .map(|(_, cp)| memory.times(&[cp.from_event_id, cp.through_event_id]))
+        .unwrap_or_default();
     let mut system_context = build_system_context(
         system_prompt,
         checkpoint,
         &checkpoint_times,
+        job_checkpoint.as_ref().map(|(name, cp)| (name.as_str(), cp)),
+        &job_checkpoint_times,
         projections.threads.as_deref(),
         &recent_for_system,
         omitted_recent,
@@ -249,7 +307,11 @@ pub fn build_budgeted(
         &mut system_context,
         &mut spans,
         Catalogs {
-            skills: crate::skills::runtime_catalog_context()?,
+            skills: if include_skills {
+                crate::skills::runtime_catalog_context()?
+            } else {
+                String::new()
+            },
             world_model: crate::world_model::runtime_catalog(memory)?,
             // Connected MCP servers and how to treat what they say; empty without any.
             mcp: crate::mcp::runtime_context(),
@@ -596,10 +658,13 @@ fn checkpoint_span(checkpoint: &MemoryCheckpoint, times: &HashMap<u64, DateTime<
 }
 
 /// `checkpoint_times`: when the checkpoint's first and last events happened.
+#[allow(clippy::too_many_arguments)]
 fn build_system_context(
     system_prompt: &str,
     checkpoint: Option<&MemoryCheckpoint>,
     checkpoint_times: &HashMap<u64, DateTime<Local>>,
+    job_checkpoint: Option<(&str, &MemoryCheckpoint)>,
+    job_checkpoint_times: &HashMap<u64, DateTime<Local>>,
     thread_snapshot: Option<&str>,
     recent: &[RecalledEvent],
     omitted_recent: usize,
@@ -628,6 +693,22 @@ fn build_system_context(
         ));
 
         context.push_str(&checkpoint.summary);
+    }
+    if let Some((job_name, job_cp)) = job_checkpoint {
+        context.push_str(&format!(
+            "\n\nACTIVE JOB MEMORY CHECKPOINT (job \"{job_name}\")\n\
+            WARNING: This checkpoint is a lossy consolidation of historical events from the currently open \
+            job \"{job_name}\", stored in this job's isolated sidecar (hidden on pause, permanently removed \
+            on close).\n\
+            It compressed {} raw job events spanning {}.\n\
+            Details may have been omitted or summarized.\n\
+            Do not treat absence from this checkpoint as evidence that something never happened.\n\
+            If exact historical detail matters, consult the episodic archive.\n\n",
+            job_cp.source_event_count,
+            checkpoint_span(job_cp, job_checkpoint_times),
+        ));
+
+        context.push_str(&job_cp.summary);
     }
     spans.mark("checkpoint", &context);
 

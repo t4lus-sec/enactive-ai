@@ -350,9 +350,10 @@ fn store_closing(goal: Option<&Goal>, closing: Option<&str>) -> Result<()> {
         Some(goal) => {
             let mut goal = goal.clone();
             goal.updated_at = stamp();
-            // Open or paused: a paused job's conversation is still in the
-            // live context, which is what an audit reads and a note quotes.
-            if let Some(job) = crate::jobs::held_job()
+            // Only an open job: a paused job's memory has been redacted and
+            // cleared from live context, so work done during a pause does not
+            // quote it.
+            if let Some(job) = crate::jobs::open_job()
                 && Some(job.as_str()) != closing
                 && !goal.touched_by.contains(&job)
             {
@@ -398,7 +399,7 @@ const HELP: &str = "\
 [goal] /goal <objective>    set a goal: s0ma works toward it turn after turn until it is achieved
        /goal --turns 30 <objective>, /goal --tokens 2m <objective>
                             the same, stopping when that many turns or generated tokens are spent
-       /goal                what it is, how far it has got, what it is waiting on
+       /goal                show it: its progress and its wait
        /goal pause          no more turns for it until /goal resume (ctrl+c during a turn does this too)
        /goal resume         carry on; --turns N or --tokens N gives a spent budget that much more
        /goal clear          drop it (also stop, off, reset, none, cancel)
@@ -1118,7 +1119,7 @@ pub fn set_hold(hold: Option<Hold>) {
         return;
     }
     if let Some(Err(error)) = change(|goal| goal.hold = hold) {
-        crate::terminal::warn_status(&format!("[goal] what it waits on was not saved: {error}"));
+        crate::terminal::warn_status(&format!("[goal] its wait was not saved: {error}"));
     }
 }
 
@@ -1140,6 +1141,139 @@ pub struct Forgotten {
     pub scrubbed: bool,
     /// The line that set it, for the typed history.
     pub typed: Option<String>,
+}
+
+/// Goal state stashed while a job is paused, so resuming can put it back and
+/// closing a paused job can still purge its typed line or finalize its marker.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum StashedGoal {
+    Owned(Box<Goal>),
+    Touched {
+        id: String,
+        note: Option<String>,
+        hold: Option<Hold>,
+    },
+}
+
+/// Read-only snapshot of goal state belonging to `job` before pausing.
+pub fn snapshot_for_pause(job: &str) -> Option<StashedGoal> {
+    let goal = current()?;
+    if goal.job.as_deref() == Some(job) {
+        Some(StashedGoal::Owned(Box::new(goal)))
+    } else if goal.touched_by.iter().any(|touched| touched == job) {
+        Some(StashedGoal::Touched { id: goal.id, note: goal.note, hold: goal.hold })
+    } else {
+        None
+    }
+}
+
+/// Temporarily hide a goal set during `job`, or scrub notes/holds written to a
+/// pre-existing goal while `job` was open, replacing them with `PAUSED_MARKER`.
+pub fn pause_job(job: &str) -> Result<Option<StashedGoal>> {
+    let Some(goal) = current() else {
+        return Ok(None);
+    };
+    if goal.job.as_deref() == Some(job) {
+        store(None)?;
+        return Ok(Some(StashedGoal::Owned(Box::new(goal))));
+    }
+    if !goal.touched_by.iter().any(|touched| touched == job) {
+        return Ok(None);
+    }
+    let stashed = StashedGoal::Touched {
+        id: goal.id.clone(),
+        note: goal.note.clone(),
+        hold: goal.hold.clone(),
+    };
+    let mut kept = goal;
+    kept.touched_by.retain(|touched| touched != job);
+    if kept.note.is_some() {
+        kept.note = Some(crate::jobs::PAUSED_MARKER.to_string());
+    }
+    kept.hold = kept.hold.map(|hold| match hold {
+        Hold::Operator(_) => Hold::Operator(crate::jobs::PAUSED_MARKER.to_string()),
+        Hold::Event(_) => Hold::Event(crate::jobs::PAUSED_MARKER.to_string()),
+    });
+    store_closing(Some(&kept), Some(job))?;
+    Ok(Some(stashed))
+}
+
+/// Restore goal state captured when `job` paused. Returns true if restored.
+pub fn restore_job(job: &str, stashed: &StashedGoal) -> Result<bool> {
+    match stashed {
+        StashedGoal::Owned(goal) => {
+            if current().is_some() {
+                return Ok(false);
+            }
+            store_closing(Some(goal.as_ref()), Some(job))?;
+            Ok(true)
+        }
+        StashedGoal::Touched { id, note, hold } => {
+            let Some(mut goal) = current() else {
+                return Ok(false);
+            };
+            if goal.id != *id {
+                return Ok(false);
+            }
+            if goal.note.is_none() || goal.note.as_deref() == Some(crate::jobs::PAUSED_MARKER) {
+                goal.note = note.clone();
+            }
+            let hold_paused = matches!(
+                goal.hold.as_ref(),
+                Some(Hold::Operator(text) | Hold::Event(text)) if text == crate::jobs::PAUSED_MARKER
+            );
+            if goal.hold.is_none() || hold_paused {
+                goal.hold = hold.clone();
+            }
+            if !goal.touched_by.iter().any(|touched| touched == job) {
+                goal.touched_by.push(job.to_string());
+            }
+            store_closing(Some(&goal), Some(job))?;
+            Ok(true)
+        }
+    }
+}
+
+/// Finalize a stashed goal when closing a job that was already paused:
+/// returns the owned goal's typed line for history purge, or upgrades a
+/// pre-existing goal's `PAUSED_MARKER` to the permanent `MARKER`.
+pub fn close_paused_job(job: &str, stashed: &StashedGoal) -> Result<Forgotten> {
+    match stashed {
+        StashedGoal::Owned(goal) => {
+            if current().is_some_and(|cur| cur.job.as_deref() == Some(job)) {
+                store(None)?;
+            }
+            Ok(Forgotten { removed: true, scrubbed: false, typed: Some(goal.typed.clone()) })
+        }
+        StashedGoal::Touched { id, .. } => {
+            let mut scrubbed = false;
+            if let Some(mut goal) = current()
+                && goal.id == *id
+            {
+                goal.touched_by.retain(|touched| touched != job);
+                if goal.note.as_deref() == Some(crate::jobs::PAUSED_MARKER) {
+                    goal.note = Some(crate::jobs::MARKER.to_string());
+                    scrubbed = true;
+                }
+                if let Some(hold) = goal.hold.clone() {
+                    let upgraded = match hold {
+                        Hold::Operator(ref text) if text == crate::jobs::PAUSED_MARKER => {
+                            scrubbed = true;
+                            Hold::Operator(crate::jobs::MARKER.to_string())
+                        }
+                        Hold::Event(ref text) if text == crate::jobs::PAUSED_MARKER => {
+                            scrubbed = true;
+                            Hold::Event(crate::jobs::MARKER.to_string())
+                        }
+                        other => other,
+                    };
+                    goal.hold = Some(upgraded);
+                }
+                store_closing(Some(&goal), Some(job))?;
+            }
+            Ok(Forgotten { removed: false, scrubbed, typed: None })
+        }
+    }
 }
 
 /// A job closed. A goal set during it is removed whole: its objective is the
@@ -1693,8 +1827,8 @@ fn settle_claim(
             };
             let notice = match (blocked, outcome.is_err()) {
                 (true, _) => format!(
-                    "[goal] blocked: {CLAIM_LIMIT} completion claims in a row were not confirmed. /goal shows what \
-                     is missing; /goal resume carries on, /goal clear drops it"
+                    "[goal] blocked: {CLAIM_LIMIT} completion claims in a row were not confirmed. /goal shows the \
+                     missing parts; /goal resume carries on, /goal clear drops it"
                 ),
                 (false, true) => format!("[goal] the audit {found}; the goal stays active"),
                 (false, false) => format!(

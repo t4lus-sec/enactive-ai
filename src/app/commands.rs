@@ -19,6 +19,15 @@ impl App {
             return Ok(CommandOutcome::Handled);
         }
 
+        // Typed mid-turn it is the keyboard thread's as well; at the idle
+        // prompt no command is in the foreground.
+        if let Some(sent) = crate::vm::handle_background_command(command) {
+            if let Err(why) = sent {
+                self.notify(&format!("[bg] {why}"));
+            }
+            return Ok(CommandOutcome::Handled);
+        }
+
         if let Some(result) = self.voice.handle_command(command) {
             self.report(result);
             return Ok(CommandOutcome::Handled);
@@ -111,32 +120,31 @@ impl App {
         }
         if let Some(result) = crate::jobs::handle_operator_command(&self.memory, command) {
             self.report(result);
-            // A close leaves the conversation in the live context, where the
-            // archive no longer has it. Rotating rebuilds the context from the
-            // redacted archive, so a later fold cannot write the content back
-            // into memory.
+            // A pause, resume, close, or project link change leaves live
+            // context out of step with the archive and projects. Unconditionally
+            // rebuild the working context so redacted turns are gone at once
+            // and restored memories take effect immediately.
             if crate::jobs::take_rotation_owed() {
                 if let Err(error) = self.compactor.flush(&self.memory) {
                     self.notify_error(&format!("[job] compaction could not be flushed: {error}"));
                 }
-                match self.rotate_context() {
-                    Ok(Some((id, tokens))) => {
+                match self.rebuild_working_context() {
+                    Ok((id, tokens)) => {
                         crate::clock::mark_rebuilt(crate::clock::Rebuild::Compaction);
+                        let tok = tokens
+                            .map(|t| format!(" ({t} input tokens)"))
+                            .unwrap_or_else(|| " (offline)".to_owned());
+                        let scope = if id > 0 {
+                            format!("through event {id}")
+                        } else {
+                            "from the current archive".to_owned()
+                        };
                         self.notify_status(
-                            &format!(
-                                "[job] working context rebuilt through event {id} ({tokens} input tokens), \
-                                 so what was redacted is no longer in front of s0ma"
-                            ),
+                            &format!("[job] working context rebuilt {scope}{tok}"),
                             false,
                         );
                         return Ok(CommandOutcome::ContextReset);
                     }
-                    Ok(None) => self.notify_status(
-                        "[job] nothing sealed to rebuild the context from: s0ma still holds the conversation \
-                         in context until the next compaction or sleep, though the archive and the stores no \
-                         longer have it",
-                        true,
-                    ),
                     Err(error) => self.notify_error(&format!("[job] the context was not rebuilt: {error}")),
                 }
             }
@@ -220,6 +228,12 @@ impl App {
             return Ok(CommandOutcome::Handled);
         }
 
+        // /milestone …, /milestones …: project milestones in each project's root index.md.
+        if let Some(result) = crate::projects::milestones::handle_operator_command(command) {
+            self.report(result);
+            return Ok(CommandOutcome::Handled);
+        }
+
         // /comment <on> <text>, /resolve <comment>: comments on boards and pages.
         if let Some(rest) = command.strip_prefix("/comment ") {
             let (on, text) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
@@ -290,8 +304,8 @@ impl App {
                 ));
                 if self.identity.edited_since_load() {
                     self.notify(
-                        "[identity] the file on disk has changed since startup. What is above is \
-                         what is in context; the edit takes effect on restart. Identity does not \
+                        "[identity] the file on disk has changed since startup. The text above is \
+                         the one in context; the edit takes effect on restart. Identity does not \
                          change mid-session by design.",
                     );
                 }
@@ -302,7 +316,7 @@ impl App {
                 if self.session.as_ref().is_some_and(|server| server.attached() > 0) {
                     self.notify(
                         "[session] /quit stops s0ma for every terminal, not just this one. \
-                         Detach instead with Ctrl-D; use /quit! if stopping it is what you meant.",
+                         Detach instead with Ctrl-D; use /quit! to stop it.",
                     );
                     return Ok(CommandOutcome::Handled);
                 }
@@ -398,14 +412,11 @@ impl App {
                 Ok(CommandOutcome::ContextReset)
             }
             "/sleep" => {
-                // Held, as the scheduled one is: the checkpoint and the world
-                // model have no event ranges to purge by, so a job's content
-                // must not reach them before it is redacted.
-                if let Some(job) = crate::jobs::sleep_held() {
+                // Only held when `jobs.json` itself is unreadable (job boundaries unknown).
+                if let Some(reason) = crate::jobs::sleep_held() {
                     self.notify_error(&format!(
-                        "[sleep] held while job \"{job}\" is open: a deep sleep writes the checkpoint and the \
-                         world model, and a close cannot take anything out of those. Close the job and run \
-                         this again, or /compact to rotate the context now."
+                        "[sleep] held ({reason}): fix jobs.json so deep sleep knows job boundaries, or /compact \
+                         to rotate the context meanwhile."
                     ));
                     return Ok(CommandOutcome::Handled);
                 }

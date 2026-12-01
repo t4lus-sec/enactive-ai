@@ -13,6 +13,7 @@
 
 pub mod journal;
 pub mod log;
+pub mod milestones;
 pub mod pages;
 pub mod summary;
 pub mod tools;
@@ -130,6 +131,171 @@ pub struct Entry {
     pub archived: bool,
     /// Another file had this id first: not used until renamed or removed.
     pub copy_of: Option<String>,
+    /// Human name of the board or audit (populated from its file summary).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// For an audit, the board name it belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<String>,
+}
+
+/// Generic refusal when an agent tries to access a project (or its boards,
+/// audits or `/share` files) linked to a paused or closed job. Never names the
+/// job.
+pub const BLOCKED_PROJECT_ERROR: &str =
+    "access denied: this project is associated with a paused or closed job";
+
+/// Top-level project folder name for a path relative to `projects/` (also
+/// strips optional `share/projects/`, `projects/`, and `.s0ma/history/`).
+pub fn project_of_rel(rel_path: &str) -> Option<&str> {
+    let mut p = rel_path.trim().trim_start_matches('/');
+    for prefix in ["share/projects/", "projects/", ".s0ma/history/"] {
+        p = p.strip_prefix(prefix).unwrap_or(p);
+    }
+    let first = p.split('/').next().unwrap_or("").trim();
+    if first.is_empty() || first.starts_with('.') {
+        None
+    } else {
+        Some(first)
+    }
+}
+
+/// True when top-level project `project` belongs to a paused or closed job.
+pub fn is_blocked_project(project: &str) -> bool {
+    crate::jobs::is_project_blocked(project)
+}
+
+/// True when `rel_path` (inside `projects/`) sits under a blocked project.
+pub fn is_blocked_rel(rel_path: &str) -> bool {
+    project_of_rel(rel_path).is_some_and(is_blocked_project)
+}
+
+/// True when board `board_id` lives inside a blocked project.
+pub fn is_board_blocked(board_id: &str) -> bool {
+    INDEX.with(|index| {
+        index.files.iter().any(|(path, e)| {
+            e.kind == Some(Kind::Board)
+                && e.copy_of.is_none()
+                && e.id == board_id
+                && is_blocked_rel(path)
+        })
+    })
+}
+
+/// True when a board referenced by name, id, or projects-relative path belongs
+/// to a blocked project.
+pub fn is_board_name_blocked(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if is_blocked_rel(trimmed) {
+        return true;
+    }
+    INDEX.with(|index| {
+        index.files.iter().any(|(path, e)| {
+            if e.kind != Some(Kind::Board) || e.copy_of.is_some() || !is_blocked_rel(path) {
+                return false;
+            }
+            if e.id == trimmed || (!e.name.is_empty() && e.name.eq_ignore_ascii_case(trimmed)) {
+                return true;
+            }
+            Path::new(path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| stem.eq_ignore_ascii_case(trimmed))
+        })
+    })
+}
+
+/// All board names belonging to currently blocked projects (for the harness
+/// tool-call/output guard and `/share/boards/` filtering).
+pub fn blocked_board_names() -> Vec<String> {
+    INDEX.with(|index| {
+        let mut out = Vec::new();
+        for (path, e) in &index.files {
+            if e.kind != Some(Kind::Board) || e.copy_of.is_some() || !is_blocked_rel(path) {
+                continue;
+            }
+            if !e.name.is_empty() {
+                out.push(e.name.clone());
+            } else if let Some(stem) = Path::new(path).file_stem().and_then(|s| s.to_str()) {
+                out.push(stem.to_owned());
+            }
+        }
+        out
+    })
+}
+
+/// True when audit `audit_name` lives in a blocked project or targets a board
+/// belonging to a blocked project.
+pub fn is_audit_blocked(audit_name: &str) -> bool {
+    let trimmed = audit_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if is_blocked_rel(trimmed) {
+        return true;
+    }
+    INDEX.with(|index| {
+        index.files.iter().any(|(path, e)| {
+            if e.kind != Some(Kind::Audit) || e.copy_of.is_some() {
+                return false;
+            }
+            let matches = e.id.eq_ignore_ascii_case(trimmed)
+                || (!e.name.is_empty() && e.name.eq_ignore_ascii_case(trimmed))
+                || Path::new(path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case(trimmed));
+            if !matches {
+                return false;
+            }
+            is_blocked_rel(path)
+                || e.board.as_deref().is_some_and(|board| {
+                    index.files.iter().any(|(bp, be)| {
+                        be.kind == Some(Kind::Board)
+                            && be.copy_of.is_none()
+                            && is_blocked_rel(bp)
+                            && (be.id == board
+                                || (!be.name.is_empty() && be.name.eq_ignore_ascii_case(board))
+                                || Path::new(bp)
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .is_some_and(|stem| stem.eq_ignore_ascii_case(board)))
+                    })
+                })
+        })
+    })
+}
+
+/// True when a path relative to the shared folder (`~/s0ma-share` or `/share`)
+/// belongs to a blocked project or one of its boards:
+/// - `projects/<P>/...`
+/// - `projects/.s0ma/history/<P>/...`
+/// - `boards/<board_in_P>...`
+pub fn is_blocked_share_path(rel_in_share: &str) -> bool {
+    let norm = rel_in_share.replace('\\', "/");
+    let p = norm.trim().trim_start_matches('/');
+    let p = p.strip_prefix("share/").unwrap_or(p);
+    if let Some(after) = p.strip_prefix("projects/") {
+        if let Some(hist) = after.strip_prefix(".s0ma/history/") {
+            return is_blocked_rel(hist);
+        }
+        return is_blocked_rel(after);
+    }
+    if let Some(after) = p.strip_prefix("boards/") {
+        let first = after.split('/').next().unwrap_or("");
+        let stem = first
+            .strip_suffix(".md")
+            .or_else(|| first.strip_suffix(".board"))
+            .or_else(|| first.strip_suffix(".json"))
+            .unwrap_or(first);
+        if !stem.is_empty() && is_board_name_blocked(stem) {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -270,6 +436,21 @@ pub fn record(kind: Kind, owner: &str, lines: Vec<Map<String, Value>>) -> Result
         Err(error) => return Err(error),
     };
     if let (Some(rel), Some((size, mtime))) = (rel(&path), stamp(&path)) {
+        let mut entry_name = String::new();
+        let mut entry_board = None;
+        match kind {
+            Kind::Board => {
+                if let Some(info) = summary::board(&path) {
+                    entry_name = info.name;
+                }
+            }
+            Kind::Audit => {
+                entry_name = owner.to_string();
+                if let Some(info) = summary::audit(&path) {
+                    entry_board = info.board;
+                }
+            }
+        }
         INDEX.with(|index| {
             let entry = index.files.entry(rel).or_default();
             entry.id = owner.to_string();
@@ -277,6 +458,12 @@ pub fn record(kind: Kind, owner: &str, lines: Vec<Map<String, Value>>) -> Result
             entry.size = size;
             entry.mtime = mtime;
             entry.live = true;
+            if !entry_name.is_empty() {
+                entry.name = entry_name;
+            }
+            if entry_board.is_some() {
+                entry.board = entry_board;
+            }
         });
         save_index();
     }
@@ -619,10 +806,17 @@ pub fn scan() -> Scanned {
     let known: HashMap<String, Entry> = INDEX.with(|index| index.files.clone());
     let mut next: HashMap<String, Entry> = HashMap::new();
     let mut seen_ids: HashMap<(Kind, String), String> = HashMap::new();
-    // Files already known at their path (and not as copies) come first, so
-    // a copy elsewhere is the one taken for the copy, at every scan.
+    // Visit boards before audits so we know which board names live inside
+    // blocked projects when deciding whether an audit is blocked; within each
+    // kind, files already known at their path (and not as copies) come first.
     let mut ordered = on_disk.clone();
-    ordered.sort_by_key(|(p, _)| !known.get(&rel(p).unwrap_or_default()).is_some_and(|e| e.copy_of.is_none()));
+    ordered.sort_by_key(|(p, _)| {
+        (
+            Kind::of_path(p) != Some(Kind::Board),
+            !known.get(&rel(p).unwrap_or_default()).is_some_and(|e| e.copy_of.is_none()),
+        )
+    });
+    let mut blocked_board_names_now: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (path, hidden) in ordered {
         let Some(rel_path) = rel(&path) else { continue };
         let Some(kind) = Kind::of_path(&path) else { continue };
@@ -638,18 +832,65 @@ pub fn scan() -> Scanned {
                     (Some(log), id)
                 }
                 Err(error) => {
-                    said.problems.push(format!("{rel_path}: {error}"));
+                    if !is_blocked_rel(&rel_path) {
+                        said.problems.push(format!("{rel_path}: {error}"));
+                    }
                     continue;
                 }
             }
         };
         if id.is_empty() {
-            said.problems.push(format!("{rel_path}: no id in its header"));
+            if !is_blocked_rel(&rel_path) {
+                said.problems.push(format!("{rel_path}: no id in its header"));
+            }
             continue;
         }
+        let need_meta = !same
+            || old.as_ref().is_none_or(|e| e.name.is_empty() || (kind == Kind::Audit && e.board.is_none()));
+        let (entry_name, entry_board) = if need_meta {
+            match kind {
+                Kind::Board => {
+                    let name = summary::board(&path)
+                        .map(|info| info.name)
+                        .filter(|n| !n.is_empty())
+                        .or_else(|| old.as_ref().map(|e| e.name.clone()).filter(|n| !n.is_empty()))
+                        .unwrap_or_else(|| {
+                            path.file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(&id)
+                                .to_owned()
+                        });
+                    (name, None)
+                }
+                Kind::Audit => {
+                    let board = summary::audit(&path)
+                        .and_then(|info| info.board)
+                        .or_else(|| old.as_ref().and_then(|e| e.board.clone()));
+                    (id.clone(), board)
+                }
+            }
+        } else {
+            let prev = old.as_ref().unwrap();
+            (prev.name.clone(), prev.board.clone())
+        };
         if let Some(first) = seen_ids.get(&(kind, id.clone())) {
-            said.copies.push(rel_path.clone());
-            next.insert(rel_path, Entry { id, kind: Some(kind), size, mtime, live: false, archived: false, copy_of: Some(first.clone()) });
+            if !is_blocked_rel(&rel_path) {
+                said.copies.push(rel_path.clone());
+            }
+            next.insert(
+                rel_path,
+                Entry {
+                    id,
+                    kind: Some(kind),
+                    size,
+                    mtime,
+                    live: false,
+                    archived: false,
+                    copy_of: Some(first.clone()),
+                    name: entry_name,
+                    board: entry_board,
+                },
+            );
             continue;
         }
         seen_ids.insert((kind, id.clone()), rel_path.clone());
@@ -658,20 +899,38 @@ pub fn scan() -> Scanned {
             (None, Some(e)) => e.archived,
             _ => false,
         };
-        let want_live = !hidden && !archived_self;
+        let blocked_by_job = is_blocked_rel(&rel_path)
+            || (kind == Kind::Audit
+                && entry_board
+                    .as_deref()
+                    .is_some_and(|b| blocked_board_names_now.contains(&b.to_ascii_lowercase())));
+        if kind == Kind::Board && blocked_by_job {
+            blocked_board_names_now.insert(id.to_ascii_lowercase());
+            if !entry_name.is_empty() {
+                blocked_board_names_now.insert(entry_name.to_ascii_lowercase());
+            }
+            if let Some(stem) = Path::new(&rel_path).file_stem().and_then(|s| s.to_str()) {
+                blocked_board_names_now.insert(stem.to_ascii_lowercase());
+            }
+        }
+        let want_live = !hidden && !archived_self && !blocked_by_job;
         // Where it was before, if it moved.
         let was = old.clone().filter(|e| e.id == id).or_else(|| {
             known.iter().find(|(p, e)| e.id == id && e.kind == Some(kind) && e.copy_of.is_none() && !on_disk.iter().any(|(d, _)| rel(d).as_deref() == Some(p.as_str()))).map(|(p, e)| {
-                said.moved.push((p.clone(), rel_path.clone()));
+                if !blocked_by_job && !is_blocked_rel(p) {
+                    said.moved.push((p.clone(), rel_path.clone()));
+                }
                 e.clone()
             })
         });
         let was_live = was.as_ref().is_some_and(|e| e.live);
         let changed = !same && was.as_ref().is_some_and(|e| !(e.size == size && e.mtime == mtime));
-        if was.is_none() {
-            said.found.push(rel_path.clone());
-        } else if changed && old.is_some() {
-            said.changed.push(rel_path.clone());
+        if !blocked_by_job {
+            if was.is_none() {
+                said.found.push(rel_path.clone());
+            } else if changed && old.is_some() {
+                said.changed.push(rel_path.clone());
+            }
         }
         let mut live = was_live;
         if want_live && (!was_live || (changed && old.is_some()) || was.is_none()) {
@@ -691,25 +950,46 @@ pub fn scan() -> Scanned {
                     Err(error) => said.problems.push(format!("{rel_path}: {error}")),
                 }
             }
-        } else if !want_live && was_live {
+        } else if !want_live && (was_live || (blocked_by_job && was.is_none())) {
             stop_work(kind, &id);
             match journal::remove(kind, &id) {
                 Ok(()) => live = false,
-                Err(error) => said.problems.push(format!("{rel_path}: {error}")),
+                Err(error) => {
+                    if !blocked_by_job {
+                        said.problems.push(format!("{rel_path}: {error}"));
+                    }
+                }
             }
         }
-        next.insert(rel_path, Entry { id, kind: Some(kind), size, mtime, live, archived: archived_self, copy_of: None });
+        next.insert(
+            rel_path,
+            Entry {
+                id,
+                kind: Some(kind),
+                size,
+                mtime,
+                live,
+                archived: archived_self,
+                copy_of: None,
+                name: entry_name,
+                board: entry_board,
+            },
+        );
     }
     // Gone: known, live, and nowhere on disk now.
     for (path, entry) in &known {
         let still = next.values().any(|e| e.id == entry.id && e.kind == entry.kind && e.copy_of.is_none());
         if !still && entry.copy_of.is_none() {
-            said.gone.push(path.clone());
+            if !is_blocked_rel(path) {
+                said.gone.push(path.clone());
+            }
             if entry.live
                 && let Some(kind) = entry.kind
             {
                 stop_work(kind, &entry.id);
-                if let Err(error) = journal::remove(kind, &entry.id) {
+                if let Err(error) = journal::remove(kind, &entry.id)
+                    && !is_blocked_rel(path)
+                {
                     said.problems.push(format!("{path}: {error}"));
                 }
             }
@@ -717,6 +997,8 @@ pub fn scan() -> Scanned {
     }
     INDEX.with(|index| index.files = next);
     drop(_writing);
+    // Auto-populate missing IDs/dates in hand-edited root index.md milestone tables.
+    milestones::sync_all(&root);
     // What the stores have that no file holds yet: written out.
     export_missing(&root, &mut said);
     save_index();
@@ -771,8 +1053,24 @@ fn export_missing(root: &Path, said: &mut Scanned) {
         let written = log::create(&path, &header).and_then(|()| log::append(&path, vec![snapshot]));
         match (written, rel(&path), stamp(&path)) {
             (Ok(_), Some(rel_path), Some((size, mtime))) => {
+                let entry_board = (kind == Kind::Audit)
+                    .then(|| summary::audit(&path).and_then(|i| i.board))
+                    .flatten();
                 INDEX.with(|index| {
-                    index.files.insert(rel_path.clone(), Entry { id, kind: Some(kind), size, mtime, live: true, archived: false, copy_of: None });
+                    index.files.insert(
+                        rel_path.clone(),
+                        Entry {
+                            id,
+                            kind: Some(kind),
+                            size,
+                            mtime,
+                            live: true,
+                            archived: false,
+                            copy_of: None,
+                            name: name.clone(),
+                            board: entry_board,
+                        },
+                    );
                 });
                 said.found.push(rel_path);
             }
@@ -945,7 +1243,8 @@ fn note(said: Scanned) {
 /// What changed in the projects since last asked, for the operator's next
 /// message to the agent.
 pub fn take_note() -> Option<String> {
-    let news = std::mem::take(&mut *crate::util::locked(&NEWS));
+    let mut news = std::mem::take(&mut *crate::util::locked(&NEWS));
+    news.retain(|line| !crate::jobs::blocks_text(line));
     if news.is_empty() {
         return None;
     }

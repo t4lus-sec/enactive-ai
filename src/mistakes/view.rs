@@ -631,7 +631,7 @@ fn header(loaded: &Loaded, width: usize) -> Vec<Line> {
     if !loaded.unseen.is_empty() {
         out.extend(wrap(
             &[
-                (Style::Problem, "not in what s0ma saw: ".into()),
+                (Style::Problem, "not in s0ma's context: ".into()),
                 (Style::Plain, loaded.unseen.join(", ")),
                 (Style::Dim, " (hindsight from the note? a correction may only use the context)".into()),
             ],

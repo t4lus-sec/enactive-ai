@@ -651,22 +651,11 @@ impl ChatOptions {
         options
     }
 
-    /// An integration pass before the last: `sleep()` at a lower reasoning
-    /// effort, since such a pass reconciles one stretch of batches and the last
-    /// pass, at xhigh, writes the checkpoint. medium by default, the step below
-    /// xhigh on the model card; S0MA_SLEEP_PASS_EFFORT sets low, medium, high
-    /// or xhigh.
-    pub fn sleep_pass() -> Self {
-        let mut options = Self::sleep();
-        options.reasoning_effort = match std::env::var("S0MA_SLEEP_PASS_EFFORT")
-            .map(|v| v.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Ok("low") => "low",
-            Ok("high") => "high",
-            Ok("xhigh") => "xhigh",
-            _ => "medium",
-        };
+    /// Low-effort sleep work (batch extraction, fact and episode consolidation,
+    /// and final checkpoint compaction).
+    pub fn sleep_low(max_tokens: u32) -> Self {
+        let mut options = Self::low();
+        options.max_tokens = max_tokens;
         options
     }
 }
@@ -1329,21 +1318,6 @@ pub fn chat_judge(
             }
         },
     )
-}
-
-/// Final integration keeps an append-only prefix on slot zero, with bounded transport time.
-pub fn chat_sleep_tools<F>(
-    messages: &[Message],
-    options: &ChatOptions,
-    tools: &[ToolDefinition],
-    on_event: F,
-) -> Result<S0maResponse, Box<dyn std::error::Error>>
-where
-    F: FnMut(StreamEvent) -> Result<(), Box<dyn std::error::Error>>,
-{
-    one_off(|| Conversation::sleep("integration"), |conversation| {
-        chat_config(messages, options, Some(tools), 0, conversation, Some(Duration::from_secs(3600)), None, 1, on_event)
-    })
 }
 
 /// Every worker lane, paired with the server's per-request ceiling.

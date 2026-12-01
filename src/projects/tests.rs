@@ -405,3 +405,114 @@ fn a_replay_never_takes_another_boards_rows() {
     assert_eq!(boards.fact(&first.id, &theirs.id).unwrap().unwrap().statement, "the save runs twice");
     assert!(boards.board("cache-stale").unwrap().is_some());
 }
+
+/// Milestones live in each project's root `index.md`, auto-populate dates via
+/// `/milestone`, the `milestone` tool, `page_write`, and `scan()`, and respect
+/// paused-job project blocking.
+#[test]
+fn project_milestones_auto_populate_dates_and_respect_job_blocks() {
+    let (root, data, _boards) = fresh();
+    crate::audit::set_store_for_test(data.join("audit.sqlite3"));
+    crate::jobs::init(&data);
+
+    tree::create_folder("", "calc").unwrap();
+    let index_path = root.join("calc/index.md");
+    std::fs::write(&index_path, "# calc\n\nA small parser project.\n").unwrap();
+
+    // Operator `/milestone` commands write directly into `calc/index.md`.
+    let added = milestones::handle_operator_command("/milestone add calc Parser core --due 2026-12-10")
+        .unwrap()
+        .unwrap();
+    assert!(added.contains("m1"), "{added}");
+    let today = crate::clock::today();
+    let md = std::fs::read_to_string(&index_path).unwrap();
+    assert!(md.contains("A small parser project."));
+    assert!(md.contains("## Milestones"));
+    assert!(md.contains(&format!("| m1 | Parser core | planned | {today} | — | 2026-12-10 | — |")));
+
+    milestones::handle_operator_command("/milestone start calc m1").unwrap().unwrap();
+    let started = milestones::list("calc").unwrap();
+    assert_eq!(started[0].status, milestones::Status::Active);
+    assert_eq!(started[0].started.as_deref(), Some(today.as_str()));
+    assert_eq!(started[0].completed, None);
+
+    milestones::handle_operator_command("/milestone done calc m1").unwrap().unwrap();
+    let done = milestones::list("calc").unwrap();
+    assert_eq!(done[0].status, milestones::Status::Done);
+    assert_eq!(done[0].completed.as_deref(), Some(today.as_str()));
+
+    milestones::handle_operator_command("/milestone reopen calc m1").unwrap().unwrap();
+    let reopened = milestones::list("calc").unwrap();
+    assert_eq!(reopened[0].status, milestones::Status::Active);
+    assert_eq!(reopened[0].completed, None);
+
+    // Agent `milestone` tool adds m2, and `project_read` exposes structured milestones & badge.
+    let m2 = call(
+        "milestone",
+        serde_json::json!({"action": "add", "project": "calc", "title": "Codegen", "status": "active", "due": "+7d"}),
+    );
+    assert_eq!(m2["ok"], true, "{m2}");
+    assert_eq!(m2["milestone"]["id"], "m2");
+    assert_eq!(m2["milestone"]["started"], today);
+
+    let listing = call("project_read", serde_json::json!({}));
+    assert!(
+        listing["projects"].as_array().unwrap().iter().any(|p| p["project"] == "calc" && p["milestones"].is_string()),
+        "{listing}"
+    );
+    let calc_read = call("project_read", serde_json::json!({"path": "calc"}));
+    assert_eq!(calc_read["milestones"].as_array().unwrap().len(), 2, "{calc_read}");
+
+    // `page_write` omitting `## Milestones` preserves them automatically.
+    let written = call(
+        "page_write",
+        serde_json::json!({"path": "calc", "markdown": "# calc\n\nRewritten overview.\n"}),
+    );
+    assert_eq!(written["ok"], true, "{written}");
+    assert_eq!(written["milestones_preserved"], true, "{written}");
+    assert_eq!(milestones::list("calc").unwrap().len(), 2);
+
+    // Hand-editing `calc/index.md` to add an undated row auto-populates on `scan()`.
+    let mut manual = std::fs::read_to_string(&index_path).unwrap();
+    manual.push_str("| | Ship release | done | | | | |\n");
+    std::fs::write(&index_path, manual).unwrap();
+    scan();
+    let after_scan = milestones::list("calc").unwrap();
+    assert_eq!(after_scan.len(), 3);
+    assert_eq!(after_scan[2].id, "m3");
+    assert_eq!(after_scan[2].created.as_deref(), Some(today.as_str()));
+    assert_eq!(after_scan[2].started.as_deref(), Some(today.as_str()));
+    assert_eq!(after_scan[2].completed.as_deref(), Some(today.as_str()));
+
+    // Linking `calc` to a job and pausing blocks agent milestone tool access.
+    let memory = crate::hippocampus::Hippocampus::new(data.join("archive.jsonl")).unwrap();
+    crate::jobs::handle_operator_command(&memory, "/job start clientwork --project calc")
+        .unwrap()
+        .unwrap();
+    crate::jobs::handle_operator_command(&memory, "/job pause clientwork")
+        .unwrap()
+        .unwrap();
+
+    let blocked = call("milestone", serde_json::json!({"action": "list", "project": "calc"}));
+    assert_eq!(blocked["ok"], false, "{blocked}");
+    assert_eq!(blocked["error"], BLOCKED_PROJECT_ERROR);
+
+    let list_all = call("milestone", serde_json::json!({"action": "list"}));
+    assert!(
+        !list_all["projects"].as_array().unwrap().iter().any(|p| p["project"] == "calc"),
+        "paused project must be hidden from milestone list: {list_all}"
+    );
+
+    // Operator `/milestone` still works locally while paused.
+    assert!(milestones::handle_operator_command("/milestone list calc").unwrap().is_ok());
+
+    // Resuming restores agent milestone access.
+    crate::jobs::handle_operator_command(&memory, "/job resume clientwork")
+        .unwrap()
+        .unwrap();
+    let unblocked = call("milestone", serde_json::json!({"action": "list", "project": "calc"}));
+    assert_eq!(unblocked["ok"], true, "{unblocked}");
+    assert_eq!(unblocked["milestones"].as_array().unwrap().len(), 3);
+
+    crate::jobs::clear_for_test();
+}

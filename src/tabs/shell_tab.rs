@@ -78,9 +78,15 @@ pub(super) fn shell_body(number: usize, session: Option<&str>, back: usize, (wid
             left.push((Style::Dim, format!("  · {}", netbox.purpose)));
         }
     }
-    let hints = if netbox.is_some() {
+    let hints = if let Some(netbox) = &netbox {
         let fold = if compacted.is_some() { "expand" } else { "collapse" };
-        vec![("⇧pgup", "scroll"), ("ctrl+o", fold), ("ctrl+\\", "control"), ("ctrl+q", "close"), ("alt n", "new"), ("alt 1", "back")]
+        let mut hints = vec![("⇧pgup", "scroll"), ("ctrl+o", fold), ("ctrl+\\", "control"), ("ctrl+q", "close"), ("alt n", "new"), ("alt 1", "back")];
+        // The command the agent's turn waits on is in this shell: it can go
+        // to the background (`tabs::shell_key`).
+        if !netbox.wheel && crate::vm::foreground_shell().as_deref() == Some(netbox.name.as_str()) {
+            hints.insert(0, ("ctrl+b", "background"));
+        }
+        hints
     } else {
         vec![("⇧pgup", "scroll"), ("alt n", "new"), ("alt 1", "back")]
     };

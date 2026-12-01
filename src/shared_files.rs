@@ -70,11 +70,10 @@ message as a diff. A file in /share is already on his machine, so send_to_operat
 /// `./notes/a.md` are all `notes/a.md`. Nothing outside it, no `..`.
 pub fn relative(dir: &str, path: &str) -> Result<String, String> {
     let path = path.trim();
-    let inside = path
-        .strip_prefix(dir)
-        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
-        .map(|rest| rest.trim_start_matches('/'))
-        .unwrap_or(path);
+    let inside_of = |root: &str| path.strip_prefix(root).filter(|rest| rest.is_empty() || rest.starts_with('/')).map(|rest| rest.trim_start_matches('/'));
+    // `/share/…` is the folder by the tools' own name for it, wherever it is
+    // (host mode keeps it in the operator's home).
+    let inside = inside_of(dir).or_else(|| (dir != crate::share::DEFAULT_SHARE_DIR).then(|| inside_of(crate::share::DEFAULT_SHARE_DIR)).flatten()).unwrap_or(path);
     if inside.starts_with('/') || inside.starts_with('~') {
         return Err(format!("{path} is not in {dir}; give a path inside it"));
     }
@@ -973,6 +972,11 @@ pub(crate) mod tests {
         assert_eq!(relative("/share", "./a.md").unwrap(), "a.md");
         assert!(relative("/share", "/etc/passwd").is_err());
         assert!(relative("/share", "/shared/a").is_err(), "a neighbour with the same start is outside");
+        // Host mode keeps the folder in the operator's home; /share still names it.
+        assert_eq!(relative("/home/op/s0ma-share", "/share/notes/a.md").unwrap(), "notes/a.md");
+        assert_eq!(relative("/home/op/s0ma-share", "/home/op/s0ma-share/a.md").unwrap(), "a.md");
+        assert!(relative("/home/op/s0ma-share", "/shared/a").is_err());
+        assert!(relative("/home/op/s0ma-share", "/home/op/.ssh/id").is_err());
         assert!(relative("/share", "../a").is_err());
         assert!(relative("/share", "a/../../b").is_err());
         assert!(relative("/share", "/share").is_err());

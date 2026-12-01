@@ -65,6 +65,9 @@ const RESIZED: &str = "resized";
 const SCROLL_BACK: &str = "scroll:";
 /// A drag on the page: its text selected (`tabs::select_from_page`).
 const SELECT: &str = "select";
+/// A right-click on the page (`code:column,row`): on a code block, a menu
+/// that copies it (`tabs::code_menu_from_page`).
+const CODE_MENU: &str = "code:";
 /// Ctrl+G at the idle prompt: the draft in the operator's editor.
 const EDIT_DRAFT: &str = "edit-draft";
 /// Ctrl+Shift+P at the idle prompt: two panes (`tabs::split_from_page`).
@@ -137,7 +140,12 @@ struct PageKeys(Emacs);
 
 impl EditMode for PageKeys {
     fn parse_event(&mut self, event: ReedlineRawEvent) -> ReedlineEvent {
-        match Event::from(event) {
+        let event = Event::from(event);
+        crate::terminal::mouse_back(&event);
+        if lend_mouse(&event) {
+            return ReedlineEvent::None;
+        }
+        match event {
             Event::Mouse(mouse) if mouse.kind == crossterm::event::MouseEventKind::ScrollUp => {
                 ReedlineEvent::ExecuteHostCommand(format!("{SCROLL_BACK}wheel"))
             }
@@ -158,6 +166,11 @@ impl EditMode for PageKeys {
                 } else {
                     ReedlineEvent::None
                 }
+            }
+            // A right-click on the conversation: a code block's menu.
+            Event::Mouse(mouse) if mouse.kind == crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right) => {
+                crate::tabs::page_press(None);
+                ReedlineEvent::ExecuteHostCommand(format!("{CODE_MENU}{},{}", mouse.column, mouse.row))
             }
             Event::Mouse(mouse) => {
                 if matches!(mouse.kind, crossterm::event::MouseEventKind::Up(_)) {
@@ -889,7 +902,7 @@ impl InputReader {
         }
         if let Err(error) = cleared {
             crate::terminal::warn(&format!(
-                "[input] the prompt history was not cleared after a job closed ({error}); what was typed \
+                "[input] the prompt history was not cleared after a job closed ({error}); text typed \
                  during it may still be recalled with Up, and saved on the way out"
             ));
             return;
@@ -1088,6 +1101,18 @@ impl InputReader {
                     continue;
                 }
 
+                Signal::HostCommand(command) if command.starts_with(CODE_MENU) => {
+                    let at = command[CODE_MENU.len()..].split_once(',').and_then(|(column, row)| Some((column.parse().ok()?, row.parse().ok()?)));
+                    let Some(at) = at else { continue };
+                    let (draft, cursor) = self.idle_draft();
+                    if let Err(error) = crate::tabs::code_menu_from_page(&self.active_display, Some((&draft, cursor)), at) {
+                        crate::tabs::close();
+                        let _ = self.active_display.uncover();
+                        crate::terminal::warn_status(&format!("[input] the conversation could not be shown: {error}"));
+                    }
+                    continue;
+                }
+
                 Signal::HostCommand(command) if command == SPLIT_PANES => {
                     let (draft, cursor) = self.idle_draft();
                     match crate::tabs::split_from_page(&self.active_display, Some((&draft, cursor))) {
@@ -1256,7 +1281,10 @@ impl InputReader {
             }
             let event = match event::poll(Duration::from_millis(100)) {
                 Ok(true) => match event::read() {
-                    Ok(event) => Some(event),
+                    Ok(event) => {
+                        crate::terminal::mouse_back(&event);
+                        Some(event)
+                    }
                     Err(error) => break Err(error),
                 },
                 Ok(false) => None,
@@ -1574,7 +1602,10 @@ fn spawn_active_input_worker(
                 let event_result = match next.take() {
                     Some(event) => Ok(Some(event)),
                     None => match event::poll(Duration::from_millis(50)) {
-                        Ok(true) => event::read().map(Some),
+                        Ok(true) => event::read().map(|event| {
+                            crate::terminal::mouse_back(&event);
+                            Some(event)
+                        }),
                         Ok(false) => Ok(None),
                         Err(error) => Err(error),
                     },
@@ -1681,6 +1712,9 @@ fn handle_active_event(
     eof_signal: &AtomicBool,
     focus: &FocusTracker,
 ) -> io::Result<()> {
+    if lend_mouse(&event) {
+        return Ok(());
+    }
     match event {
         Event::FocusGained | Event::FocusLost => {
             focus.seen.store(true, Ordering::SeqCst);
@@ -1767,6 +1801,19 @@ fn handle_active_event(
                 return Ok(());
             }
             switching_screens(|| match crate::tabs::select_from_page(display, None) {
+                Ok(_) => Ok(()),
+                Err(error) => {
+                    crate::tabs::close();
+                    display.uncover()?;
+                    Err(error)
+                }
+            })
+        }
+
+        // A right-click on the conversation: a code block's menu.
+        Event::Mouse(mouse) if mouse.kind == crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right) => {
+            crate::tabs::page_press(None);
+            switching_screens(|| match crate::tabs::code_menu_from_page(display, None, (mouse.column, mouse.row)) {
                 Ok(_) => Ok(()),
                 Err(error) => {
                     crate::tabs::close();
@@ -1885,7 +1932,16 @@ fn handle_active_key(
             }
             K::Char('a' | 'A') => return motion(editor, display, Draft::home),
             K::Char('e' | 'E') => return motion(editor, display, Draft::end),
-            K::Char('b' | 'B') => return motion(editor, display, Draft::left),
+            // The command the turn waits on goes to the background, and
+            // the agent is free (`vm::send_to_background`). Said on the
+            // progress line, until the next key.
+            K::Char('b' | 'B') => {
+                return display.set_hint(Some(match crate::vm::send_to_background() {
+                    // The page says so once the call has returned.
+                    Ok(said) => format!("to the background: {said}"),
+                    Err(why) => why,
+                }));
+            }
             K::Char('f' | 'F') => return motion(editor, display, Draft::right),
             K::Char('p' | 'P') => return vertical(editor, display, true),
             K::Char('n' | 'N') => return vertical(editor, display, false),
@@ -2041,6 +2097,16 @@ fn steer_text(
     if let Some(report) = crate::kill::handle_command(&text) {
         commit(&text, OperatorNote::Plain)?;
         display.write_stream(&format!("{STATUS_STYLE}{}{RESET}\r\n", report.replace('\n', "\r\n")))?;
+        return Ok(Steered::Done);
+    }
+
+    // /bg acts here too: it frees the agent from the call it is in.
+    if let Some(sent) = crate::vm::handle_background_command(&text) {
+        commit(&text, OperatorNote::Plain)?;
+        // Sent: the page says so once the call has returned.
+        if let Err(why) = sent {
+            display.notice(&format!("bg · {why}"), &format!("[bg] {why}"), true)?;
+        }
         return Ok(Steered::Done);
     }
 
@@ -2381,6 +2447,18 @@ impl Drop for InputReader {
         self.leave_tab_modes();
         let _ = self.end_active();
     }
+}
+
+/// Ctrl with a press on the page: the mouse is the terminal's
+/// (`terminal::lend_mouse`), said the first time.
+fn lend_mouse(event: &Event) -> bool {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let lent = crate::terminal::lend_mouse(event);
+    if lent {
+        crate::tabs::page_press(None);
+        SAID.call_once(|| crate::terminal::say_status(&format!("[mouse] {}", crate::terminal::LENT_NOTE.trim_start_matches("mouse "))));
+    }
+    lent
 }
 
 /// Alt+A or Alt+X on the page: approval mode's answer, and what came of it

@@ -185,6 +185,20 @@ pub fn execute(call: &ToolCall, worker: &str) -> String {
         }
     }
     let audit_name = text("audit");
+    let board_arg = text("board");
+    let name_arg = text("name");
+    if (!audit_name.is_empty() && crate::projects::is_audit_blocked(&audit_name))
+        || (!board_arg.is_empty() && crate::projects::is_board_name_blocked(&board_arg))
+        || (!name_arg.is_empty() && crate::projects::is_audit_blocked(&name_arg))
+    {
+        return rejected(crate::projects::BLOCKED_PROJECT_ERROR);
+    }
+    if !audit_name.is_empty()
+        && let Ok(Some(found)) = store.audit(&audit_name)
+        && found.board.as_deref().is_some_and(crate::projects::is_board_name_blocked)
+    {
+        return rejected(crate::projects::BLOCKED_PROJECT_ERROR);
+    }
     match call.function.name.as_str() {
         "audit_start" => {
             let mut settings = Settings::default();

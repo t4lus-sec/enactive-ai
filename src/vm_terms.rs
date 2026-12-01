@@ -401,6 +401,11 @@ pub fn set_error(error: String) {
     changed();
 }
 
+/// Whether the operator holds the wheel of netbox `name`.
+pub fn wheel_held(name: &str) -> bool {
+    with(|state| state.netboxes.iter().any(|netbox| netbox.name == name && netbox.wheel))
+}
+
 /// Ctrl+\ in a netbox: the operator takes the wheel (s0ma types nowhere in it; its
 /// commands go to its lane), or gives it back. Shown at once; the machine
 /// is told away from the keys.
@@ -414,6 +419,10 @@ pub fn toggle_wheel(session: &str) -> bool {
         taken
     });
     changed();
+    // An audit's shell: taking it pauses the audit, handing it back resumes.
+    if let Some(audit) = name.strip_prefix("audit-") {
+        crate::audit_run::wheel(audit, taken);
+    }
     let script = crate::netboxes::option_script(&name, "@s0ma_wheel", taken.then_some("1"));
     if !cfg!(test) {
         let _ = std::thread::Builder::new().name("netbox-wheel".into()).spawn(move || {

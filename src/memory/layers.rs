@@ -680,6 +680,49 @@ pub struct MemoryLayers {
     path: PathBuf,
 }
 
+/// Rows captured from `MemoryLayers` when a job pauses, so resuming puts them
+/// back with the exact ids, pointers and timestamps they had.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StashedLayers {
+    pub gists: Vec<StashedGist>,
+    pub open_items: Vec<StashedOpenItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StashedGist {
+    pub id: i64,
+    pub level: String,
+    pub from_event_id: i64,
+    pub through_event_id: i64,
+    pub source_hash: String,
+    pub tokens: i64,
+    pub time_label: String,
+    pub written_by: String,
+    pub text: String,
+    pub mechanical: i64,
+    pub created_at: String,
+    pub distance: i64,
+    pub job: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StashedOpenItem {
+    pub id: i64,
+    pub kind: String,
+    pub state: String,
+    pub from_event_id: i64,
+    pub through_event_id: i64,
+    pub text: String,
+    pub tokens: i64,
+    pub members: i64,
+    pub pointer_id: Option<i64>,
+    pub resolution: String,
+    pub handed_off_to: Option<String>,
+    pub created_at: String,
+    pub distance: i64,
+    pub job: Option<String>,
+}
+
 impl MemoryLayers {
     pub fn beside_archive(archive: &Path) -> Self {
         Self { path: archive.with_file_name("memory_layers.sqlite3") }
@@ -874,6 +917,192 @@ impl MemoryLayers {
             crate::hippocampus::compact(&db);
         }
         Ok((gists, items))
+    }
+
+    /// What `purge_job` will remove for `job` and `ranges`, read without mutating
+    /// the database so the caller can persist it in the pause vault first.
+    pub fn snapshot_job(&self, job: &str, ranges: &[(u64, u64)]) -> Result<StashedLayers> {
+        if !self.path.exists() {
+            return Ok(StashedLayers::default());
+        }
+        let db = self.connect()?;
+        let mut gist_ids: HashSet<i64> = HashSet::new();
+        let mut gists = Vec::new();
+        let read_gist = |row: &rusqlite::Row<'_>| -> rusqlite::Result<StashedGist> {
+            Ok(StashedGist {
+                id: row.get(0)?,
+                level: row.get(1)?,
+                from_event_id: row.get(2)?,
+                through_event_id: row.get(3)?,
+                source_hash: row.get(4)?,
+                tokens: row.get(5)?,
+                time_label: row.get(6)?,
+                written_by: row.get(7)?,
+                text: row.get(8)?,
+                mechanical: row.get(9)?,
+                created_at: row.get(10)?,
+                distance: row.get(11)?,
+                job: row.get(12)?,
+            })
+        };
+        {
+            let mut stmt = db.prepare(
+                "SELECT id,level,from_event_id,through_event_id,source_hash,tokens,time_label,\
+                 written_by,text,mechanical,created_at,distance,job FROM gists WHERE job=?1 ORDER BY id",
+            )?;
+            for row in stmt.query_map(params![job], read_gist)? {
+                let gist = row?;
+                if gist_ids.insert(gist.id) {
+                    gists.push(gist);
+                }
+            }
+        }
+        for (from, through) in ranges {
+            let (from, through) = (sql_id(*from), sql_id(*through));
+            let mut stmt = db.prepare(
+                "SELECT id,level,from_event_id,through_event_id,source_hash,tokens,time_label,\
+                 written_by,text,mechanical,created_at,distance,job FROM gists \
+                 WHERE through_event_id >= ?1 AND from_event_id <= ?2 ORDER BY id",
+            )?;
+            for row in stmt.query_map(params![from, through], read_gist)? {
+                let gist = row?;
+                if gist_ids.insert(gist.id) {
+                    gists.push(gist);
+                }
+            }
+        }
+
+        let read_item = |row: &rusqlite::Row<'_>| -> rusqlite::Result<StashedOpenItem> {
+            Ok(StashedOpenItem {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                state: row.get(2)?,
+                from_event_id: row.get(3)?,
+                through_event_id: row.get(4)?,
+                text: row.get(5)?,
+                tokens: row.get(6)?,
+                members: row.get(7)?,
+                pointer_id: row.get(8)?,
+                resolution: row.get(9)?,
+                handed_off_to: row.get(10)?,
+                created_at: row.get(11)?,
+                distance: row.get(12)?,
+                job: row.get(13)?,
+            })
+        };
+        let all_items: Vec<StashedOpenItem> = {
+            let mut stmt = db.prepare(
+                "SELECT id,kind,state,from_event_id,through_event_id,text,tokens,members,\
+                 pointer_id,resolution,handed_off_to,created_at,distance,job FROM open_items ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], read_item)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut doomed: HashSet<i64> = HashSet::new();
+        for item in &all_items {
+            let by_job = item.job.as_deref() == Some(job);
+            let by_range = item.kind == "item"
+                && ranges.iter().any(|(from, through)| {
+                    item.through_event_id >= sql_id(*from) && item.from_event_id <= sql_id(*through)
+                });
+            if by_job || by_range {
+                doomed.insert(item.id);
+            }
+        }
+        // Any set-aside item whose pointer is doomed will be removed as orphaned.
+        let doomed_pointers: HashSet<i64> = all_items
+            .iter()
+            .filter(|item| item.kind == "pointer" && doomed.contains(&item.id))
+            .map(|item| item.id)
+            .collect();
+        for item in &all_items {
+            if item.state == "set_aside"
+                && item.pointer_id.is_some_and(|pid| doomed_pointers.contains(&pid))
+            {
+                doomed.insert(item.id);
+            }
+        }
+        // Any remaining pointer whose set-aside members are all doomed will be
+        // deleted by `refresh_pointer`.
+        for item in &all_items {
+            if item.kind == "pointer" && !doomed.contains(&item.id) {
+                let any_surviving = all_items.iter().any(|member| {
+                    member.state == "set_aside"
+                        && member.pointer_id == Some(item.id)
+                        && !doomed.contains(&member.id)
+                });
+                if !any_surviving {
+                    doomed.insert(item.id);
+                }
+            }
+        }
+        let open_items = all_items.into_iter().filter(|item| doomed.contains(&item.id)).collect();
+        Ok(StashedLayers { gists, open_items })
+    }
+
+    /// Put rows captured by `snapshot_job` back into the layers and refresh
+    /// every surviving pointer so set-aside counts match again.
+    pub fn restore_stashed(&self, stashed: &StashedLayers) -> Result<(usize, usize)> {
+        if stashed.gists.is_empty() && stashed.open_items.is_empty() {
+            return Ok((0, 0));
+        }
+        let mut db = self.connect()?;
+        let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for gist in &stashed.gists {
+            transaction.execute(
+                "INSERT OR REPLACE INTO gists(id,level,from_event_id,through_event_id,source_hash,\
+                 tokens,time_label,written_by,text,mechanical,created_at,distance,job) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                params![
+                    gist.id,
+                    gist.level,
+                    gist.from_event_id,
+                    gist.through_event_id,
+                    gist.source_hash,
+                    gist.tokens,
+                    gist.time_label,
+                    gist.written_by,
+                    gist.text,
+                    gist.mechanical,
+                    gist.created_at,
+                    gist.distance,
+                    gist.job,
+                ],
+            )?;
+        }
+        for item in &stashed.open_items {
+            transaction.execute(
+                "INSERT OR REPLACE INTO open_items(id,kind,state,from_event_id,through_event_id,\
+                 text,tokens,members,pointer_id,resolution,handed_off_to,created_at,distance,job) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                params![
+                    item.id,
+                    item.kind,
+                    item.state,
+                    item.from_event_id,
+                    item.through_event_id,
+                    item.text,
+                    item.tokens,
+                    item.members,
+                    item.pointer_id,
+                    item.resolution,
+                    item.handed_off_to,
+                    item.created_at,
+                    item.distance,
+                    item.job,
+                ],
+            )?;
+        }
+        let pointers: Vec<i64> = {
+            let mut statement = transaction.prepare("SELECT id FROM open_items WHERE kind='pointer'")?;
+            let rows = statement.query_map([], |row| row.get::<_, i64>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for pointer in pointers {
+            Self::refresh_pointer(&transaction, pointer)?;
+        }
+        transaction.commit()?;
+        Ok((stashed.gists.len(), stashed.open_items.len()))
     }
 
     /// Everything a job left in the layers, gone: the rows it wrote and the
@@ -1439,7 +1668,52 @@ pub trait Sources {
 
 impl Sources for crate::hippocampus::Hippocampus {
     fn stage_facts(&self, facts: &[crate::facts::Candidate]) -> usize {
-        crate::facts::stage(&crate::world_model::path_for(self), facts).unwrap_or(0)
+        if facts.is_empty() {
+            return 0;
+        }
+        let latest = self.last_event_id();
+        let all_ranges = crate::jobs::all_job_ranges(latest);
+        let open = crate::jobs::open_job_ranges(latest);
+        if all_ranges.is_empty() && open.is_none() {
+            return crate::facts::stage(&crate::world_model::path_for(self), facts).unwrap_or(0);
+        }
+        let mut base_facts = Vec::new();
+        let mut job_facts = Vec::new();
+        for candidate in facts {
+            let in_open = open.as_ref().is_some_and(|(_, ranges)| {
+                crate::jobs::overlaps_ranges(candidate.from_event, candidate.through_event, ranges)
+                    || candidate
+                        .evidence
+                        .iter()
+                        .any(|id| crate::jobs::in_ranges(*id, ranges))
+            });
+            if in_open {
+                job_facts.push(candidate.clone());
+            } else {
+                let in_any_job = crate::jobs::overlaps_ranges(
+                    candidate.from_event,
+                    candidate.through_event,
+                    &all_ranges,
+                ) || candidate
+                    .evidence
+                    .iter()
+                    .any(|id| crate::jobs::in_ranges(*id, &all_ranges));
+                if !in_any_job {
+                    base_facts.push(candidate.clone());
+                }
+            }
+        }
+        let mut staged = 0usize;
+        if !base_facts.is_empty() {
+            staged += crate::facts::stage(&crate::world_model::path_for(self), &base_facts).unwrap_or(0);
+        }
+        if !job_facts.is_empty()
+            && let Ok(Some((_, sidecar))) = crate::jobs::ensure_open_job_sidecar()
+        {
+            staged += crate::facts::stage(&sidecar, &job_facts).unwrap_or(0);
+            crate::jobs::restrict_sidecar_permissions(&sidecar);
+        }
+        staged
     }
 
     fn spans(&self, ranges: &[(u64, u64)]) -> Result<Vec<crate::hippocampus::SpanDigest>> {

@@ -9,7 +9,12 @@ pub(super) fn history_body(tab: &mut Open, display: &ActiveDisplay, width: usize
     }
     let rows = tab.history.as_ref().map(|history| history.rows.clone()).unwrap_or_default();
     let detail = if tab.expanded { "less" } else { "more" };
-    (rows, Footer::new(vec![(Style::Dim, "s0ma, further back".into())], vec![("esc", "back"), ("^o", detail)]))
+    // What a copy from the page's menu said, until a key or a click.
+    let left = match &tab.kept {
+        Some(said) => vec![(Style::Plain, said.clone())],
+        None => vec![(Style::Dim, "s0ma, further back".into())],
+    };
+    (rows, Footer::new(left, vec![("esc", "back"), ("^o", detail)]))
 }
 
 /// The agent's page in a pane: its conversation as the page draws it, following
@@ -23,10 +28,7 @@ pub(super) fn page_body(tab: &mut Open, display: &ActiveDisplay, width: usize) -
     if let Some(working) = &working {
         rows.push(vec![(Style::Work, format!("  [*] {working}"))]);
     }
-    let left = match working {
-        Some(_) => vec![(Style::Status, "s0ma · what is sent steers it".to_string())],
-        None => vec![(Style::Status, "s0ma".to_string())],
-    };
+    let left = vec![(Style::Status, "s0ma".to_string())];
     let detail = if tab.expanded { "less" } else { "more" };
     let mut hints = vec![("⏎", "send")];
     if working.is_some() {

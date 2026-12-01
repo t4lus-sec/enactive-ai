@@ -38,13 +38,15 @@ pub fn note(text: String) {
 
 /// The events that start a turn, as one message.
 pub fn take_turn() -> Option<String> {
-    let events = std::mem::take(&mut *crate::util::locked(&TURN));
+    let mut events = std::mem::take(&mut *crate::util::locked(&TURN));
+    events.retain(|event| !crate::jobs::blocks_text(event));
     (!events.is_empty()).then(|| format!("[AUDIT EVENTS — from the operator and the harness]\n{}", events.join("\n")))
 }
 
 /// The quiet ones, for the operator's next message.
 pub fn take_note() -> Option<String> {
-    let notes = std::mem::take(&mut *crate::util::locked(&NOTES));
+    let mut notes = std::mem::take(&mut *crate::util::locked(&NOTES));
+    notes.retain(|note| !crate::jobs::blocks_text(note));
     (!notes.is_empty()).then(|| format!("[audits] {}", notes.join("; ")))
 }
 
@@ -233,7 +235,7 @@ fn ensure_lead(boards: &crate::board::BoardStore, board: &crate::board::Board, a
         return Ok(lead.clone());
     }
     let scope = if audit.scope.is_empty() { audit.targets.join(", ") } else { audit.scope.join(", ") };
-    let direction = format!("audit {} — check what {scope} claims", audit.name);
+    let direction = format!("audit {} — check the claims of {scope}", audit.name);
     let batch = [(direction, format!("the harness runs audit {} for this project", audit.name), Vec::new(), 6)];
     let intents = match boards.declare_intents(&board.id, &batch, usize::MAX, Local::now()).map_err(err)? {
         Ok(intents) => intents,
@@ -926,6 +928,11 @@ pub const UPDATE_MARKER: &str = "[audits — update, rendered by the harness]";
 pub fn lines(store: &AuditStore) -> audit::Result<Vec<(String, String)>> {
     let mut out = Vec::new();
     for audit in store.audits()? {
+        if crate::projects::is_audit_blocked(&audit.name)
+            || audit.board.as_deref().is_some_and(crate::projects::is_board_name_blocked)
+        {
+            continue;
+        }
         if !audit.shown() || (audit.standing() && audit.rerun_proposed.is_none() && audit.status == Status::Standing) {
             continue;
         }
@@ -1162,11 +1169,20 @@ fn list(store: &AuditStore) -> Reply {
 
 /// What the projects tab and the board show of the audits on a board.
 pub fn for_board(board: &str) -> Vec<Audit> {
+    if crate::projects::is_board_name_blocked(board) {
+        return Vec::new();
+    }
     let Some(store) = audit::store() else { return Vec::new() };
-    let mut out: Vec<Audit> = store.audits().unwrap_or_default().into_iter().filter(|a| a.board.as_deref() == Some(board) && !a.archived).collect();
+    let mut out: Vec<Audit> = store
+        .audits()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| a.board.as_deref() == Some(board) && !a.archived && !crate::projects::is_audit_blocked(&a.name))
+        .collect();
     for link in store.links(None, Some(board)).unwrap_or_default() {
         if link.kind == "linked"
             && !out.iter().any(|a| a.name == link.audit)
+            && !crate::projects::is_audit_blocked(&link.audit)
             && let Ok(Some(audit)) = store.audit(&link.audit)
             && !audit.archived
         {
@@ -1178,7 +1194,13 @@ pub fn for_board(board: &str) -> Vec<Audit> {
 
 /// Whether any audit is under way (workers get the audit tools then).
 pub fn any_live() -> bool {
-    audit::store().and_then(|s| s.audits().ok()).is_some_and(|audits| audits.iter().any(|a| matches!(a.status, Status::Harvesting | Status::Checking)))
+    audit::store().and_then(|s| s.audits().ok()).is_some_and(|audits| {
+        audits.iter().any(|a| {
+            matches!(a.status, Status::Harvesting | Status::Checking)
+                && !crate::projects::is_audit_blocked(&a.name)
+                && !a.board.as_deref().is_some_and(crate::projects::is_board_name_blocked)
+        })
+    })
 }
 
 /// What waits for the operator across audits: the tab bar's `[!]`.

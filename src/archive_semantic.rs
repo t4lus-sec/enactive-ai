@@ -59,6 +59,11 @@ struct Config {
 }
 impl Config {
     fn load() -> Result<Self> {
+        // Off in the overview (or S0MA_EMBEDDINGS=off): nothing is embedded,
+        // and every user of an embedder says so and does without.
+        if !crate::model_config::embeddings_on() {
+            return Err(crate::model_config::EMBEDDINGS_OFF.into());
+        }
         fn env(key: &str, default: &str) -> String {
             std::env::var(key).unwrap_or_else(|_| default.into())
         }
@@ -400,6 +405,11 @@ fn initialize(path: &Path, config: &Config) -> Result<usize> {
     )?)?)
 }
 fn engine(source: &Path) -> Result<Arc<Engine>> {
+    // Turned off while an index runs: searches use keywords only, and the
+    // indexer waits (`Engine::run`). Turned on again, it carries on.
+    if !crate::model_config::embeddings_on() {
+        return Err(crate::model_config::EMBEDDINGS_OFF.into());
+    }
     let source = if source.is_absolute() {
         source.to_owned()
     } else {
@@ -502,6 +512,15 @@ impl Engine {
         // What the operator was last told, so a failure is said once, not every pass.
         let mut announced: Option<String> = None;
         loop {
+            if !crate::model_config::embeddings_on() {
+                if let Ok(mut status) = self.status.lock() {
+                    status.state = "off".into();
+                }
+                // Whatever came in meanwhile is read on the first pass after.
+                last_stamp = None;
+                std::thread::sleep(Duration::from_secs(15));
+                continue;
+            }
             let stamp = std::fs::metadata(source)
                 .ok()
                 .map(|m| (m.len(), m.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
@@ -631,6 +650,9 @@ fn embed(client: &Client, config: &Config, text: &str, query: bool) -> Result<Ve
     embed_prefixed(client, config, prefix, text)
 }
 fn embed_prefixed(client: &Client, config: &Config, prefix: &str, text: &str) -> Result<Vec<f32>> {
+    if !crate::model_config::embeddings_on() {
+        return Err(crate::model_config::EMBEDDINGS_OFF.into());
+    }
     if text.len() > CHUNK_BYTES {
         return Err(
             "semantic query exceeds 1800 UTF-8 bytes; use a shorter description or literal mode"

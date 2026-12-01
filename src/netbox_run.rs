@@ -46,6 +46,12 @@ pub struct Ask {
     /// The operator approved it already (`approval.rs`): no confirm prompt
     /// in the shell as well.
     pub approved: bool,
+    /// Whose it is, above it in the shell, when not s0ma's or a subagent's
+    /// (`audit c9`: an audit's check, drawn in the harness's teal).
+    pub label: Option<String>,
+    /// Never moved to a lane when the shell is busy: an audit's commands run
+    /// in its own shell or wait.
+    pub no_lane: bool,
 }
 
 /// A command typed into a netbox, being waited for.
@@ -175,8 +181,9 @@ pub fn start(ask: &Ask, run: Run) -> Result<Started, String> {
             Prepared::Failed(error) => return Ok(Started::Elsewhere(format!("{} could not take it: {error}", netboxes::display(&first.name)))),
         }
     };
-    // A subagent's netbox, or a lane, has no lane of its own.
-    if ask.worker.is_some() || netboxes::is_lane(&first.name) {
+    // A subagent's netbox, a lane, or a shell that keeps its own (an
+    // audit's), has no lane of its own.
+    if ask.worker.is_some() || ask.no_lane || netboxes::is_lane(&first.name) {
         return Ok(Started::Elsewhere(format!("{} was busy ({busy})", netboxes::display(&first.name))));
     }
     let lane = Spec {
@@ -244,6 +251,8 @@ fn prepare(ask: &Ask, spec: &Spec, id: &str, run: Run) -> Result<Prepared, Strin
         // Whose command it is, for the comment above it: a subagent's by its name.
         if let Some((run_id, _)) = &ask.worker {
             script.push_str(&format!(" && printf %s {} > \"$f.who\"", crate::util::shell_quote(&netboxes::agent_label(run_id))));
+        } else if let Some(label) = &ask.label {
+            script.push_str(&format!(" && printf %s {} > \"$f.who\"", crate::util::shell_quote(label)));
         }
         if confirm {
             script.push_str(" && : > \"$f.confirm\"");
@@ -351,6 +360,17 @@ fn wait_script(typed: &Typed, early: bool, confirm_secs: u64, limit: u64) -> Str
          case \"$out\" in __DONE__*|__GONE__*) tmux set-option -u -t {session} @s0ma_running 2>/dev/null ;; esac; true",
         inner_run = as_account(typed.user.as_deref(), &inner),
     )
+}
+
+/// The line the harness drew from a command's end (an audit's verdict),
+/// for the shell to print under it in the harness's teal.
+pub fn verdict(typed: &Typed, text: &str, run: Run) -> Result<(), String> {
+    let script = format!(
+        "f=\"$HOME/.s0ma-netbox/cmd/{}\"; printf %s '{}' | base64 -d > \"$f.verdict.new\" && mv -f \"$f.verdict.new\" \"$f.verdict\"",
+        typed.id,
+        STANDARD.encode(text.replace('\n', " ").as_bytes())
+    );
+    run(&as_account(typed.user.as_deref(), &script), 30).map(|_| ())
 }
 
 /// Wait for `typed` (see `wait_script`): how it ended.

@@ -288,6 +288,17 @@ struct ReceiveArgs {
 /// The tool, on the production guest command path.
 pub fn execute(call: &crate::types::ToolCall) -> Result<String, Box<dyn std::error::Error>> {
     let args: ReceiveArgs = serde_json::from_str(&call.function.arguments)?;
+    let blocked = crate::share::files::relative(&share_dir(), &args.path)
+        .ok()
+        .is_some_and(|rel| crate::projects::is_blocked_share_path(&rel))
+        || crate::projects::is_blocked_share_path(&args.path);
+    if blocked {
+        return Ok(serde_json::json!({
+            "ok": false,
+            "error": crate::projects::BLOCKED_PROJECT_ERROR,
+        })
+        .to_string());
+    }
     let received = receive(&args.path, args.name.as_deref(), &receive_dir(), &mut run_on_machine)?;
     crate::llm::background_status(format_args!(
         "[share] s0ma sent {} → {}",

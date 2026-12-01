@@ -405,14 +405,6 @@ pub fn put(
     crate::facts::nudge(path);
     Ok(revision)
 }
-pub fn revision(path: &Path) -> Result<String> {
-    let db = open(path)?;
-    let mut stmt = db.prepare("SELECT id,revision FROM wm_models ORDER BY id")?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, row_u64(r, 1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(digest(&serde_json::to_vec(&rows)?))
-}
 pub fn catalog(path: &Path, offset: usize, limit: usize) -> Result<Value> {
     let db = open(path)?;
     let total: u64 = db.query_row("SELECT count(*) FROM wm_models", [], |r| row_u64(r, 0))?;
@@ -426,8 +418,26 @@ pub fn catalog(path: &Path, offset: usize, limit: usize) -> Result<Value> {
     )
 }
 pub fn runtime_catalog(memory: &Hippocampus) -> Result<String> {
+    let job_note = crate::jobs::open_job_sidecar_path()
+        .and_then(|(job_name, sidecar)| {
+            if !sidecar.exists() {
+                return None;
+            }
+            let db = open(&sidecar).ok()?;
+            let count: u64 = db
+                .query_row("SELECT count(*) FROM wm_records", [], |r| row_u64(r, 0))
+                .ok()?;
+            (count > 0).then(|| {
+                format!(
+                    "\n\n[ACTIVE JOB FACTS]\nJob \"{job_name}\" holds {count} consolidated fact(s) in its isolated \
+                     deep-sleep sidecar (searchable via fact_search, readable via world_record_get; hidden on pause \
+                     and removed on close)."
+                )
+            })
+        })
+        .unwrap_or_default();
     Ok(format!(
-        "\n\n[WORLD MODELS]\n{GUIDE}\nCatalog (refresh with world_model_list):\n{}{}",
+        "\n\n[WORLD MODELS]\n{GUIDE}\nCatalog (refresh with world_model_list):\n{}{}{job_note}",
         catalog(&path_for(memory), 0, 20)?,
         // A pin that can't be read costs the block, never the context.
         crate::facts::pinned_block(memory).unwrap_or_default()
@@ -538,7 +548,30 @@ pub fn execute(memory: &Hippocampus, call: &ToolCall) -> Result<String> {
         }
         "world_model_get" | "world_record_get" => {
             let a: ReadArgs = serde_json::from_str(&call.function.arguments)?;
-            let mut db = open(&path)?;
+            // If the target record/model is not in base world_model.sqlite3,
+            // fall back read-only to the currently open job's sidecar (when open).
+            let target_path = {
+                let base_has = if call.function.name == "world_model_get" {
+                    model_exists(&path, &a.id)?
+                } else {
+                    record_exists(&path, &a.id)?
+                };
+                if base_has {
+                    path.clone()
+                } else if let Some((_, sidecar)) = crate::jobs::open_job_sidecar_path()
+                    && sidecar.exists()
+                    && (if call.function.name == "world_model_get" {
+                        model_exists(&sidecar, &a.id)?
+                    } else {
+                        record_exists(&sidecar, &a.id)?
+                    })
+                {
+                    sidecar
+                } else {
+                    path.clone()
+                }
+            };
+            let mut db = open(&target_path)?;
             let tx = db.transaction()?;
             let (value, rev) = if call.function.name == "world_model_get" {
                 let mut v = model_value(&tx, &a.id)?;

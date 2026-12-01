@@ -40,8 +40,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -366,7 +367,7 @@ pub fn calibration_report(world: &Path) -> Result<String> {
         }
     }
     out.push_str(
-        "\nA level means what it says when its held share falls in order: certain highest, doubtful lowest. \
+        "\nThe levels are calibrated when the held share falls in order: certain highest, doubtful lowest. \
          Few facts at a level say little either way.\n",
     );
     Ok(out)
@@ -543,10 +544,16 @@ impl Encoder for crate::archive::Embedder {
 /// Embed up to `limit` records whose vector is missing or stale; how many
 /// were. Each waits for any generation in flight first: nobody is waiting.
 pub fn refresh_vectors(world: &Path, limit: usize) -> Result<usize> {
+    if !world.exists() {
+        return Ok(0);
+    }
     refresh_with(world, limit, &crate::archive::Embedder::new()?, true)
 }
 
 fn refresh_with(world: &Path, limit: usize, embedder: &dyn Encoder, yielding: bool) -> Result<usize> {
+    if !world.exists() {
+        return Ok(0);
+    }
     let mut db = crate::world_model::open(world)?;
     let records = load(&db)?;
     sync(&mut db, &records)?;
@@ -569,6 +576,9 @@ fn refresh_with(world: &Path, limit: usize, embedder: &dyn Encoder, yielding: bo
         if yielding {
             crate::archive::yield_to_generation();
         }
+        if !world.exists() {
+            break;
+        }
         let vector = unit(embedder.document(&text)?)?;
         // Never hold a write transaction while the embedder works.
         db.execute(
@@ -581,23 +591,38 @@ fn refresh_with(world: &Path, limit: usize, embedder: &dyn Encoder, yielding: bo
 }
 
 static INDEXING: AtomicBool = AtomicBool::new(false);
-static AGAIN: AtomicBool = AtomicBool::new(false);
+static PENDING_WORLDS: OnceLock<Mutex<VecDeque<PathBuf>>> = OnceLock::new();
 
 /// A record was written: embed what changed, on a thread of its own, one
-/// at a time (a write while it runs makes it go round again).
+/// database at a time (handles both base `world_model.sqlite3` and an open
+/// job's sidecar without starving either).
 pub fn nudge(world: &Path) {
     if cfg!(test) {
         return;
     }
-    AGAIN.store(true, Ordering::SeqCst);
+    let queue = PENDING_WORLDS.get_or_init(Default::default);
+    if let Ok(mut pending) = queue.lock() {
+        let target = world.to_path_buf();
+        if !pending.contains(&target) {
+            pending.push_back(target);
+        }
+    }
     if INDEXING.swap(true, Ordering::SeqCst) {
         return;
     }
-    let world = world.to_path_buf();
     let spawned = std::thread::Builder::new().name("fact-index".into()).spawn(move || {
-        while AGAIN.swap(false, Ordering::SeqCst) {
+        let queue = PENDING_WORLDS.get_or_init(Default::default);
+        loop {
+            let next = queue.lock().ok().and_then(|mut pending| pending.pop_front());
+            let Some(path) = next else { break };
+            if !path.exists() {
+                continue;
+            }
             loop {
-                match refresh_vectors(&world, 32) {
+                if !path.exists() {
+                    break;
+                }
+                match refresh_vectors(&path, 32) {
                     Ok(0) => break,
                     Ok(_) => {}
                     // The embedder is down: the next write, or the next
@@ -607,6 +632,13 @@ pub fn nudge(world: &Path) {
             }
         }
         INDEXING.store(false, Ordering::SeqCst);
+        // Handle a push that raced right before INDEXING cleared.
+        if let Ok(pending) = queue.lock()
+            && let Some(first) = pending.front().cloned()
+        {
+            drop(pending);
+            nudge(&first);
+        }
     });
     if spawned.is_err() {
         INDEXING.store(false, Ordering::SeqCst);
@@ -655,22 +687,62 @@ fn current_of<'a>(id: &'a str, by_id: &'a HashMap<String, &'a Record>) -> &'a st
     at
 }
 
+/// Active world-model databases for read-only overlay: base `world_model.sqlite3`
+/// plus the currently open job's sidecar (when open and materialized on disk).
+/// Never includes paused or closed job sidecars.
+fn active_worlds(memory: &Hippocampus) -> Vec<(PathBuf, bool)> {
+    let base = crate::world_model::path_for(memory);
+    let mut out = vec![(base.clone(), false)];
+    if let Some((_, sidecar)) = crate::jobs::open_job_sidecar_path()
+        && sidecar.exists()
+        && sidecar != base
+    {
+        out.push((sidecar, true));
+    }
+    out
+}
+
+fn map_record_id(id: &str, is_sidecar: bool) -> String {
+    if is_sidecar
+        && let Some(rest) = id.strip_prefix(STAGED)
+    {
+        format!("{STAGED}job:{rest}")
+    } else {
+        id.to_string()
+    }
+}
+
 /// The names of the entities `text` mentions (by any of their names), as
 /// their titles: what a follow-up most likely points back at. Empty when
 /// there is no world model, or nothing is named.
 pub fn names_in(memory: &Hippocampus, text: &str) -> Vec<String> {
-    let world = crate::world_model::path_for(memory);
-    if text.trim().is_empty() || !world.exists() {
+    if text.trim().is_empty() {
         return Vec::new();
     }
-    let found = (|| -> Result<Vec<String>> {
-        let mut db = crate::world_model::open(&world)?;
-        let records = load(&db)?;
-        sync(&mut db, &records)?;
-        let titles: HashMap<&str, &str> = records.iter().map(|(r, _)| (r.id.as_str(), r.title.as_str())).collect();
-        Ok(entities_named(&db, text)?.into_iter().filter_map(|id| titles.get(id.as_str()).map(|t| t.to_string())).collect())
-    })();
-    found.unwrap_or_default()
+    let mut out = Vec::new();
+    for (world, _) in active_worlds(memory) {
+        if !world.exists() {
+            continue;
+        }
+        let found = (|| -> Result<Vec<String>> {
+            let mut db = crate::world_model::open(&world)?;
+            let records = load(&db)?;
+            sync(&mut db, &records)?;
+            let titles: HashMap<&str, &str> = records.iter().map(|(r, _)| (r.id.as_str(), r.title.as_str())).collect();
+            Ok(entities_named(&db, text)?
+                .into_iter()
+                .filter_map(|id| titles.get(id.as_str()).map(|t| t.to_string()))
+                .collect())
+        })();
+        if let Ok(names) = found {
+            for name in names {
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Entities whose names are in `query`, longest name first; a name inside
@@ -852,12 +924,26 @@ pub fn find(memory: &Hippocampus, args: &Args, arms: Arms) -> Result<Found> {
     }
 }
 
-/// `find`, with the encoder given (or why there is none).
+/// `find`, with the encoder given (or why there is none). Searches base
+/// `world_model.sqlite3` plus the currently open job's sidecar (when open).
 pub fn find_with(
     memory: &Hippocampus,
     args: &Args,
     arms: Arms,
     embedder: std::result::Result<&dyn Encoder, String>,
+) -> Result<Found> {
+    find_in_worlds(memory, args, arms, embedder, &active_worlds(memory))
+}
+
+/// Multi-store fact search across `worlds` (`(db_path, is_sidecar)`).
+/// Every store is queried read-only (only FTS/alias index sync runs per store),
+/// and their arms are merged cleanly before reciprocal rank fusion.
+pub(crate) fn find_in_worlds(
+    memory: &Hippocampus,
+    args: &Args,
+    arms: Arms,
+    embedder: std::result::Result<&dyn Encoder, String>,
+    worlds: &[(PathBuf, bool)],
 ) -> Result<Found> {
     let query = args.query.trim();
     if query.is_empty() && args.subject.as_deref().is_none_or(|s| s.trim().is_empty()) {
@@ -866,10 +952,41 @@ pub fn find_with(
     let limit = args.limit.clamp(1, 20);
     let now = Utc::now();
     let window = crate::archive::rank::TimeWindow::parse(args.since.as_deref(), args.until.as_deref(), chrono::Local::now())?;
-    let world = crate::world_model::path_for(memory);
-    let mut db = crate::world_model::open(&world)?;
-    let records = load(&db)?;
-    sync(&mut db, &records)?;
+
+    struct LoadedWorld {
+        db: Connection,
+        is_sidecar: bool,
+        records: Vec<(Record, String)>,
+    }
+    let mut dbs: Vec<LoadedWorld> = Vec::new();
+    for (path, is_sidecar) in worlds {
+        if *is_sidecar && !path.exists() {
+            continue;
+        }
+        let mut db = crate::world_model::open(path)?;
+        let db_records = load(&db)?;
+        sync(&mut db, &db_records)?;
+        dbs.push(LoadedWorld {
+            db,
+            is_sidecar: *is_sidecar,
+            records: db_records,
+        });
+    }
+
+    let mut records: Vec<(Record, String)> = Vec::new();
+    let mut owner: HashMap<String, usize> = HashMap::new();
+    for (db_idx, loaded) in dbs.iter().enumerate() {
+        for (rec, at) in &loaded.records {
+            let mut mapped = rec.clone();
+            mapped.id = map_record_id(&rec.id, loaded.is_sidecar);
+            if owner.contains_key(&mapped.id) {
+                continue;
+            }
+            owner.insert(mapped.id.clone(), db_idx);
+            records.push((mapped, at.clone()));
+        }
+    }
+
     let by_id: HashMap<String, &Record> = records.iter().map(|(r, _)| (r.id.clone(), r)).collect();
     let updated: HashMap<&str, &str> = records.iter().map(|(r, at)| (r.id.as_str(), at.as_str())).collect();
     let mut warnings = Vec::new();
@@ -902,7 +1019,15 @@ pub fn find_with(
         if by_id.get(subject).is_some_and(|r| r.kind == "entity") {
             entity_ids.push(subject.to_string());
         } else {
-            let named = entities_named(&db, subject)?;
+            let mut named = Vec::new();
+            for loaded in &dbs {
+                for id in entities_named(&loaded.db, subject)? {
+                    let mapped = map_record_id(&id, loaded.is_sidecar);
+                    if !named.contains(&mapped) {
+                        named.push(mapped);
+                    }
+                }
+            }
             if named.is_empty() {
                 warnings.push(format!("No entity is known as {subject:?}; searched the text instead."));
             }
@@ -910,9 +1035,12 @@ pub fn find_with(
         }
     }
     if matches!(arms, Arms::All | Arms::Entity) && !query.is_empty() {
-        for id in entities_named(&db, query)? {
-            if !entity_ids.contains(&id) {
-                entity_ids.push(id);
+        for loaded in &dbs {
+            for id in entities_named(&loaded.db, query)? {
+                let mapped = map_record_id(&id, loaded.is_sidecar);
+                if !entity_ids.contains(&mapped) {
+                    entity_ids.push(mapped);
+                }
             }
         }
     }
@@ -932,21 +1060,28 @@ pub fn find_with(
         }
     }
 
-    // Keyword.
+    // Keyword (BM25 across every active world; lower bm25() = stronger match).
     let mut literal_arm: Vec<(String, Option<f32>)> = Vec::new();
     if matches!(arms, Arms::All | Arms::Literal)
         && let Some(expression) = crate::archive::match_expression(query, false)
     {
-        literal_arm = db
-            .prepare("SELECT record_id FROM fact_text WHERE fact_text MATCH ?1 ORDER BY bm25(fact_text), rowid LIMIT ?2")?
-            .query_map(params![expression, (POOL * 2) as i64], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .into_iter()
-            .map(|id| (id, None))
-            .collect();
+        let mut ranked_literal: Vec<(String, f64)> = Vec::new();
+        for loaded in &dbs {
+            let rows: Vec<(String, f64)> = loaded
+                .db
+                .prepare("SELECT record_id, bm25(fact_text) FROM fact_text WHERE fact_text MATCH ?1 ORDER BY bm25(fact_text), rowid LIMIT ?2")?
+                .query_map(params![&expression, (POOL * 2) as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (id, score) in rows {
+                ranked_literal.push((map_record_id(&id, loaded.is_sidecar), score));
+            }
+        }
+        ranked_literal.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        ranked_literal.truncate(POOL * 2);
+        literal_arm = ranked_literal.into_iter().map(|(id, _)| (id, None)).collect();
     }
 
-    // Cosine.
+    // Cosine (embed query once, score across every active world).
     let mut semantic_arm: Vec<(String, Option<f32>)> = Vec::new();
     let mut embedded = 0;
     let mut semantic_ran = false;
@@ -958,22 +1093,27 @@ pub fn find_with(
         }) {
             Ok((fp, vector)) => {
                 semantic_ran = true;
-                let names = names(&records);
-                let rows: Vec<(String, String, String)> = db
-                    .prepare("SELECT record_id, text_hash, vector_json FROM fact_vectors WHERE fingerprint=?1")?
-                    .query_map([&fp], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                    .collect::<rusqlite::Result<_>>()?;
                 let mut scored = Vec::new();
-                for (id, hash, raw) in rows {
-                    let Some(record) = by_id.get(&id) else { continue };
-                    // A vector of text that has since changed is not this record's.
-                    if digest(&vector_text(record, &names)) != hash {
-                        continue;
-                    }
-                    embedded += 1;
-                    let stored: Vec<f32> = serde_json::from_str(&raw)?;
-                    if let Some(score) = cosine(&vector, &stored) {
-                        scored.push((id, score));
+                for loaded in &dbs {
+                    let db_names = names(&loaded.records);
+                    let db_by_raw: HashMap<&str, &Record> =
+                        loaded.records.iter().map(|(r, _)| (r.id.as_str(), r)).collect();
+                    let rows: Vec<(String, String, String)> = loaded
+                        .db
+                        .prepare("SELECT record_id, text_hash, vector_json FROM fact_vectors WHERE fingerprint=?1")?
+                        .query_map([&fp], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    for (raw_id, hash, raw) in rows {
+                        let Some(record) = db_by_raw.get(raw_id.as_str()) else { continue };
+                        // A vector of text that has since changed is not this record's.
+                        if digest(&vector_text(record, &db_names)) != hash {
+                            continue;
+                        }
+                        embedded += 1;
+                        let stored: Vec<f32> = serde_json::from_str(&raw)?;
+                        if let Some(score) = cosine(&vector, &stored) {
+                            scored.push((map_record_id(&raw_id, loaded.is_sidecar), score));
+                        }
                     }
                 }
                 scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -1020,7 +1160,17 @@ pub fn find_with(
     cited.dedup();
     let support = sources(memory, &cited).unwrap_or_default();
     let support: HashMap<u64, Source> = support.into_iter().map(|s| (s.id, s)).collect();
-    let saved = evidence_hashes(&db, &shown)?;
+    let mut saved: HashMap<String, BTreeMap<u64, String>> = HashMap::new();
+    for (db_idx, loaded) in dbs.iter().enumerate() {
+        let group: Vec<&Record> = shown
+            .iter()
+            .copied()
+            .filter(|r| owner.get(&r.id) == Some(&db_idx))
+            .collect();
+        if !group.is_empty() {
+            saved.extend(evidence_hashes(&loaded.db, &group)?);
+        }
+    }
 
     let mut hits = Vec::new();
     for (id, score, match_type, cos) in fused.into_iter().take(limit) {
@@ -1088,7 +1238,7 @@ pub fn execute(memory: &Hippocampus, call: &ToolCall) -> Result<String> {
         );
     }
     let lines: Vec<String> = found.hits.iter().map(Hit::line).collect();
-    note_use(&crate::world_model::path_for(memory), &found.hits.iter().take(3).map(|h| h.id.clone()).collect::<Vec<_>>());
+    note_use_for_memory(memory, &found.hits.iter().take(3).map(|h| h.id.clone()).collect::<Vec<_>>());
     Ok(json!({
         "ok": true,
         "hits": found.hits,
@@ -1167,18 +1317,42 @@ fn ensure_pins(db: &Connection) -> Result<()> {
 }
 
 /// Facts were put in front of the agent (pushed, or a search's best): counted,
-/// for pinning the ones it keeps needing.
+/// for pinning the ones it keeps needing. Only counts IDs present in `world`.
 pub fn note_use(world: &Path, ids: &[String]) {
+    if ids.is_empty() || !world.exists() {
+        return;
+    }
     let Ok(db) = crate::world_model::open(world) else { return };
     if ensure_pins(&db).is_err() {
         return;
     }
     let now = Utc::now().to_rfc3339();
     for id in ids.iter().filter(|id| !id.starts_with(STAGED)) {
+        let exists: bool = db
+            .query_row("SELECT EXISTS(SELECT 1 FROM wm_records WHERE id=?1)", [id], |r| r.get(0))
+            .unwrap_or(false);
+        if !exists {
+            continue;
+        }
         let _ = db.execute(
             "INSERT INTO fact_uses VALUES (?1, 1, ?2) ON CONFLICT(record_id) DO UPDATE SET uses=uses+1, last_used=excluded.last_used",
             params![id, now],
         );
+    }
+}
+
+/// Route `note_use` to whichever store actually owns each fact ID (base
+/// `world_model.sqlite3` or the open job's sidecar), so a job fact's ID is
+/// never written into base `fact_uses`.
+pub fn note_use_for_memory(memory: &Hippocampus, ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    note_use(&crate::world_model::path_for(memory), ids);
+    if let Some((_, sidecar)) = crate::jobs::open_job_sidecar_path()
+        && sidecar.exists()
+    {
+        note_use(&sidecar, ids);
     }
 }
 
@@ -1253,45 +1427,62 @@ pub fn promote(world: &Path) -> Result<usize> {
 
 /// The pinned facts, for the system context: loaded when the context is
 /// rebuilt (at start and after sleep), so it does not move between turns.
+/// Includes pinned facts from the open job's sidecar when a job is open.
 /// Empty when nothing is pinned.
 pub fn pinned_block(memory: &Hippocampus) -> Result<String> {
-    let world = crate::world_model::path_for(memory);
-    if !world.exists() {
-        return Ok(String::new());
-    }
-    let pinned = pins(&world)?;
-    if pinned.is_empty() {
-        return Ok(String::new());
-    }
-    let db = crate::world_model::open(&world)?;
-    let records = load(&db)?;
-    let by_id: HashMap<String, &Record> = records.iter().map(|(r, _)| (r.id.clone(), r)).collect();
     let now = Utc::now();
-    // The operator's first, then sleep's; a replaced one shows its replacement.
-    let mut ordered: Vec<(&String, &String)> = pinned.iter().collect();
-    ordered.sort_by_key(|(id, by)| (by.as_str() != "operator", (*id).clone()));
+    let limit = pinned_limit();
     let mut seen = BTreeSet::new();
     let mut lines = Vec::new();
-    for (id, by) in ordered {
-        let current = current_of(id, &by_id).to_string();
-        let Some(record) = by_id.get(&current) else { continue };
-        if !is_current(record, now) || !seen.insert(current.clone()) {
-            continue;
+
+    let mut collect_from = |world: &Path, job_tag: Option<&str>| -> Result<()> {
+        if !world.exists() || lines.len() >= limit {
+            return Ok(());
         }
-        let support = sources(memory, &record.supporting_evidence_ids).unwrap_or_default();
-        let assessed = assess(record, &support, support.len() == record.supporting_evidence_ids.len(), false, now);
-        let mark = if by == "operator" { " · pinned by the operator" } else { "" };
-        lines.push(format!(
-            "- [fact {}] {} · {} ({}){mark}",
-            current,
-            one_line(&record.statement, 300),
-            assessed.level.as_str(),
-            assessed.reason
-        ));
-        if lines.len() >= pinned_limit() {
-            break;
+        let pinned = pins(world)?;
+        if pinned.is_empty() {
+            return Ok(());
         }
+        let db = crate::world_model::open(world)?;
+        let records = load(&db)?;
+        let by_id: HashMap<String, &Record> = records.iter().map(|(r, _)| (r.id.clone(), r)).collect();
+        // The operator's first, then sleep's; a replaced one shows its replacement.
+        let mut ordered: Vec<(&String, &String)> = pinned.iter().collect();
+        ordered.sort_by_key(|(id, by)| (by.as_str() != "operator", (*id).clone()));
+        for (id, by) in ordered {
+            let current = current_of(id, &by_id).to_string();
+            let Some(record) = by_id.get(&current) else { continue };
+            if !is_current(record, now) || !seen.insert(current.clone()) {
+                continue;
+            }
+            let support = sources(memory, &record.supporting_evidence_ids).unwrap_or_default();
+            let assessed = assess(record, &support, support.len() == record.supporting_evidence_ids.len(), false, now);
+            let mut mark = if by == "operator" { " · pinned by the operator".to_string() } else { String::new() };
+            if let Some(job) = job_tag {
+                mark.push_str(&format!(" · job \"{job}\""));
+            }
+            lines.push(format!(
+                "- [fact {}] {} · {} ({}){mark}",
+                current,
+                one_line(&record.statement, 300),
+                assessed.level.as_str(),
+                assessed.reason
+            ));
+            if lines.len() >= limit {
+                break;
+            }
+        }
+        Ok(())
+    };
+
+    let base = crate::world_model::path_for(memory);
+    collect_from(&base, None)?;
+    if let Some((job_name, sidecar)) = crate::jobs::open_job_sidecar_path()
+        && sidecar != base
+    {
+        collect_from(&sidecar, Some(&job_name))?;
     }
+
     if lines.is_empty() {
         return Ok(String::new());
     }
@@ -1372,6 +1563,174 @@ fn staged_records(db: &Connection) -> Result<Vec<(Record, String)>> {
         .collect())
 }
 
+/// A staged fact row captured before a job pauses, so resuming restores it
+/// without re-folding the job's stretch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct StashedFact {
+    pub id: i64,
+    pub statement: String,
+    pub digest: String,
+    pub basis: String,
+    pub evidence_json: String,
+    pub from_event: i64,
+    pub through_event: i64,
+    pub created_at: String,
+    pub state: String,
+    pub result_record: Option<String>,
+    pub note: Option<String>,
+}
+
+fn has_staged_table(db: &Connection) -> Result<bool> {
+    let exists: Option<i64> = db
+        .query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fact_staged'", [], |r| r.get(0))
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+fn staged_overlaps_ranges(
+    from_event: i64,
+    through_event: i64,
+    evidence_json: &str,
+    ranges: &[(u64, u64)],
+) -> bool {
+    let span_hits = ranges.iter().any(|(from, through)| {
+        let f = (*from).min(i64::MAX as u64) as i64;
+        let t = (*through).min(i64::MAX as u64) as i64;
+        through_event >= f && from_event <= t
+    });
+    if span_hits {
+        return true;
+    }
+    serde_json::from_str::<Vec<u64>>(evidence_json)
+        .unwrap_or_default()
+        .into_iter()
+        .any(|id| ranges.iter().any(|(from, through)| (*from..=*through).contains(&id)))
+}
+
+/// Read-only snapshot of every `fact_staged` row overlapping `ranges`.
+pub(crate) fn snapshot_staged_ranges(world: &Path, ranges: &[(u64, u64)]) -> Result<Vec<StashedFact>> {
+    if !world.exists() || ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let db = crate::world_model::open(world)?;
+    if !has_staged_table(&db)? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = db.prepare(
+        "SELECT id, statement, digest, basis, evidence_json, from_event, through_event, \
+         created_at, state, result_record, note FROM fact_staged ORDER BY id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(StashedFact {
+            id: r.get(0)?,
+            statement: r.get(1)?,
+            digest: r.get(2)?,
+            basis: r.get(3)?,
+            evidence_json: r.get(4)?,
+            from_event: r.get(5)?,
+            through_event: r.get(6)?,
+            created_at: r.get(7)?,
+            state: r.get(8)?,
+            result_record: r.get(9)?,
+            note: r.get(10)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let fact = row?;
+        if staged_overlaps_ranges(fact.from_event, fact.through_event, &fact.evidence_json, ranges) {
+            out.push(fact);
+        }
+    }
+    Ok(out)
+}
+
+/// Delete every `fact_staged` row overlapping `ranges` and remove its derived
+/// keyword/vector index entries, compacting the database afterwards.
+pub(crate) fn purge_staged_ranges(world: &Path, ranges: &[(u64, u64)]) -> Result<usize> {
+    if !world.exists() || ranges.is_empty() {
+        return Ok(0);
+    }
+    let mut db = crate::world_model::open(world)?;
+    if !has_staged_table(&db)? {
+        return Ok(0);
+    }
+    let ids: Vec<i64> = {
+        let mut stmt = db.prepare("SELECT id, evidence_json, from_event, through_event FROM fact_staged")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
+        })?;
+        let mut doomed = Vec::new();
+        for row in rows {
+            let (id, ev, from_ev, through_ev) = row?;
+            if staged_overlaps_ranges(from_ev, through_ev, &ev, ranges) {
+                doomed.push(id);
+            }
+        }
+        doomed
+    };
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    initialize(&db)?;
+    let tx = db.transaction()?;
+    for id in &ids {
+        tx.execute("DELETE FROM fact_staged WHERE id=?1", [id])?;
+        let record_id = format!("{STAGED}{id}");
+        tx.execute("DELETE FROM fact_text WHERE record_id=?1", [&record_id])?;
+        tx.execute("DELETE FROM fact_fts_state WHERE record_id=?1", [&record_id])?;
+        tx.execute("DELETE FROM fact_aliases WHERE record_id=?1", [&record_id])?;
+        tx.execute("DELETE FROM fact_vectors WHERE record_id=?1", [&record_id])?;
+    }
+    tx.commit()?;
+    crate::hippocampus::compact(&db);
+    Ok(ids.len())
+}
+
+/// Restore `fact_staged` rows captured before a job paused (used when restoring
+/// into the same DB or migrating legacy pre-sidecar staged facts into a job's
+/// isolated sidecar without colliding on autoincrement IDs).
+pub(crate) fn restore_staged(world: &Path, stashed: &[StashedFact]) -> Result<usize> {
+    if stashed.is_empty() {
+        return Ok(0);
+    }
+    let mut db = crate::world_model::open(world)?;
+    ensure_staged(&db)?;
+    let mut known: BTreeSet<String> = db
+        .prepare("SELECT digest FROM fact_staged WHERE state='staged'")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let tx = db.transaction()?;
+    let mut inserted = 0usize;
+    for fact in stashed {
+        if fact.state == "staged" && !known.insert(fact.digest.clone()) {
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO fact_staged \
+             (statement, digest, basis, evidence_json, from_event, through_event, \
+              created_at, state, result_record, note) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                fact.statement,
+                fact.digest,
+                fact.basis,
+                fact.evidence_json,
+                fact.from_event,
+                fact.through_event,
+                fact.created_at,
+                fact.state,
+                fact.result_record,
+                fact.note,
+            ],
+        )?;
+        inserted += 1;
+    }
+    tx.commit()?;
+    nudge(world);
+    Ok(inserted)
+}
+
 /// Stage `candidates`, leaving out any whose wording is already staged or
 /// held as a current fact. How many were staged.
 pub fn stage(world: &Path, candidates: &[Candidate]) -> Result<usize> {
@@ -1446,234 +1805,824 @@ fn settle_staged(world: &Path, id: i64, state: &str, record: Option<&str>, note:
     Ok(())
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Operation {
-    staged: i64,
-    op: String,
-    #[serde(default)]
-    record: Option<Record>,
-    #[serde(default)]
-    target: Option<String>,
-    #[serde(default)]
-    expected_revision: Option<u64>,
-    #[serde(default)]
-    evidence_ids: Vec<u64>,
-    reason: String,
+/// Compact summary of a named world model, for sleep fact consolidation.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ModelSummary {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
 }
 
-/// One consolidation operation; the record it wrote.
-fn apply(memory: &Hippocampus, world: &Path, op: Operation) -> Result<Option<String>> {
-    let db = crate::world_model::open(world)?;
-    ensure_staged(&db)?;
-    let state: Option<String> =
-        db.query_row("SELECT state FROM fact_staged WHERE id=?1", [op.staged], |r| r.get(0)).optional()?;
-    match state.as_deref() {
-        None => return Err(format!("no staged fact {}", op.staged).into()),
-        Some("staged") => {}
-        Some(other) => return Err(format!("staged fact {} is already {other}", op.staged).into()),
+/// Read the world-model catalog for sleep consolidation. When consolidating into
+/// an isolated job sidecar (`read_only_base = Some(base)`), base model IDs are
+/// also listed as category suggestions so job facts can organize under familiar
+/// model IDs inside the sidecar without mutating `base`.
+pub(crate) fn models_catalog_with_base(
+    world: &Path,
+    read_only_base: Option<&Path>,
+) -> Result<Vec<ModelSummary>> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for path in std::iter::once(world).chain(read_only_base) {
+        if !path.exists() {
+            continue;
+        }
+        let db = crate::world_model::open(path)?;
+        let rows = db
+            .prepare("SELECT id, title, summary FROM wm_models ORDER BY id")?
+            .query_map([], |r| {
+                Ok(ModelSummary {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    summary: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for row in rows {
+            if seen.insert(row.id.clone()) {
+                out.push(row);
+            }
+        }
     }
-    let reason = format!("{} (staged fact {})", op.reason.trim(), op.staged);
-    let target = || op.target.as_deref().ok_or_else(|| format!("{} needs a target record", op.op));
-    let written = match op.op.as_str() {
-        "add" => {
-            let record = op.record.ok_or("add needs a record")?;
-            if read_record(world, &record.id)?.is_some() {
-                return Err(format!("{} exists already: update, supersede or confirm it", record.id).into());
-            }
-            let id = record.id.clone();
-            crate::world_model::put(world, record, 0, &reason, memory)?;
-            Some(id)
-        }
-        "update" => {
-            let record = op.record.ok_or("update needs the revised record")?;
-            let target = target()?;
-            if record.id != target {
-                return Err("update revises the target record: its id must be the target's".into());
-            }
-            let expected = op.expected_revision.ok_or("update needs expected_revision (read the record first)")?;
-            crate::world_model::put(world, record, expected, &reason, memory)?;
-            Some(target.to_string())
-        }
-        "supersede" => {
-            let record = op.record.ok_or("supersede needs the new record")?;
-            let target = target()?.to_string();
-            let (mut old, revision) = read_record(world, &target)?.ok_or_else(|| format!("no record {target}"))?;
-            if record.id == target {
-                return Err("supersede writes a new record: give it its own id".into());
-            }
-            let ended = record.valid_from.clone().unwrap_or_else(|| Utc::now().to_rfc3339());
-            let id = record.id.clone();
-            crate::world_model::put(world, record, 0, &reason, memory)?;
-            old.superseded_by = Some(id.clone());
-            old.valid_until = Some(ended);
-            old.status = "retired".into();
-            crate::world_model::put(world, old, revision, &format!("replaced by {id}: {reason}"), memory)?;
-            Some(id)
-        }
-        "confirm" => {
-            let target = target()?.to_string();
-            if op.evidence_ids.is_empty() {
-                return Err("confirm needs evidence_ids: the events that show it again".into());
-            }
-            let (mut record, revision) = read_record(world, &target)?.ok_or_else(|| format!("no record {target}"))?;
-            for id in op.evidence_ids {
-                if !record.supporting_evidence_ids.contains(&id) && !record.counterevidence_ids.contains(&id) {
-                    record.supporting_evidence_ids.push(id);
-                }
-            }
-            crate::world_model::put(world, record, revision, &reason, memory)?;
-            Some(target)
-        }
-        "drop" => None,
-        other => return Err(format!("unknown op {other:?}: add, update, supersede, confirm or drop").into()),
-    };
-    let state = if written.is_some() { "consolidated" } else { "dropped" };
-    settle_staged(world, op.staged, state, written.as_deref(), &op.reason)?;
-    Ok(written)
+    Ok(out)
 }
 
-/// Sleep's tools for staged facts: the list, with the nearest facts held,
-/// and the operations.
-pub fn execute_sleep(memory: &Hippocampus, call: &ToolCall) -> Result<String> {
-    let world = crate::world_model::path_for(memory);
-    match call.function.name.as_str() {
-        "fact_staged_list" => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct A {
-                #[serde(default)]
-                limit: Option<usize>,
-            }
-            let a: A = serde_json::from_str(&call.function.arguments)?;
-            let db = crate::world_model::open(&world)?;
-            ensure_staged(&db)?;
-            let total: i64 = db.query_row("SELECT count(*) FROM fact_staged WHERE state='staged'", [], |r| r.get(0))?;
-            let rows: Vec<(i64, String, String, String, i64, i64)> = db
-                .prepare(
-                    "SELECT id, statement, basis, evidence_json, from_event, through_event FROM fact_staged
-                     WHERE state='staged' ORDER BY id LIMIT ?1",
-                )?
-                .query_map([a.limit.unwrap_or(20).clamp(1, 50) as i64], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
-                })?
-                .collect::<rusqlite::Result<_>>()?;
-            drop(db);
-            let mut staged = Vec::new();
-            for (id, statement, basis, evidence, from, through) in rows {
-                let args = Args { query: statement.clone(), subject: None, since: None, until: None, include: Include::Current, limit: 6 };
-                let nearest: Vec<Value> = find(memory, &args, Arms::All)
-                    .map(|found| {
-                        found
-                            .hits
-                            .into_iter()
-                            .filter(|hit| !hit.id.starts_with(STAGED))
-                            .take(5)
-                            .map(|hit| json!({"id": hit.id, "statement": hit.statement, "certainty": hit.certainty, "model_id": hit.model_id}))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                staged.push(json!({
-                    "staged": id,
-                    "statement": statement,
-                    "basis": basis,
-                    "evidence_ids": serde_json::from_str::<Value>(&evidence).unwrap_or(json!([])),
-                    "from_event": from,
-                    "through_event": through,
-                    "nearest": nearest,
-                }));
-            }
-            Ok(json!({"ok": true, "total": total, "staged": staged,
-                "instruction": "Each staged fact came from working memory's account of the archive stretch from_event..through_event. \
-                    A reported one has no evidence ID yet: find the operator's message in that stretch with archive_get or \
-                    archive_search before writing it. nearest lists facts already held that resemble it."}).to_string())
-        }
-        "fact_consolidate" => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct A {
-                operations: Vec<Operation>,
-            }
-            let a: A = serde_json::from_str(&call.function.arguments)?;
-            if a.operations.is_empty() || a.operations.len() > 50 {
-                return Err("send 1 to 50 operations".into());
-            }
-            let mut results = Vec::new();
-            for op in a.operations {
-                let staged = op.staged;
-                let kind = op.op.clone();
-                results.push(match apply(memory, &world, op) {
-                    Ok(record) => json!({"staged": staged, "op": kind, "ok": true, "record": record}),
-                    Err(error) => json!({"staged": staged, "op": kind, "ok": false, "error": error.to_string()}),
-                });
-            }
-            let failed = results.iter().filter(|r| r["ok"] == false).count();
-            Ok(json!({"ok": failed == 0, "results": results,
-                "note": if failed > 0 { "Each operation stands or fails on its own: only the failed ones need sending again, fixed." } else { "" }}).to_string())
-        }
-        _ => Err("unknown fact tool".into()),
-    }
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
-pub fn sleep_tool_definitions() -> Vec<ToolDefinition> {
-    vec![
-        ToolDefinition::function(
-            "fact_staged_list",
-            "List the candidate facts working memory staged while folding, oldest first, each with the archive stretch it \
-             came from and the nearest facts already held.",
-            json!({"type":"object","additionalProperties":false,"properties":{"limit":{"type":"integer","minimum":1,"maximum":50}}}),
-        ),
-        ToolDefinition::function(
-            "fact_consolidate",
-            "Settle staged facts, one operation each: add (a new record), update (revise the target record, by its \
-             expected_revision), supersede (a new record replacing the target, which is kept, marked replaced and ended), \
-             confirm (the target holds again: evidence_ids are added to it) or drop (not a fact, or already covered; say \
-             why). Records take the world_record_put shape; set volatility, and subject_id when the fact is about an \
-             entity. Each operation is checked and applied on its own.",
-            json!({"type":"object","additionalProperties":false,"properties":{"operations":{"type":"array","items":{
-                "type":"object","additionalProperties":false,"properties":{
-                    "staged":{"type":"integer"},
-                    "op":{"type":"string","enum":["add","update","supersede","confirm","drop"]},
-                    "record":{"type":"object"},
-                    "target":{"type":"string"},
-                    "expected_revision":{"type":"integer","minimum":1},
-                    "evidence_ids":{"type":"array","items":{"type":"integer"}},
-                    "reason":{"type":"string"}},
-                "required":["staged","op","reason"]}}},"required":["operations"]}),
-        ),
-    ]
+/// An existing world-model fact surfaced near a staged candidate.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct NearestFact {
+    pub id: String,
+    pub model_id: String,
+    pub kind: String,
+    pub title: String,
+    pub statement: String,
+    pub status: String,
+    pub basis: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volatility: Option<String>,
+    pub certainty: String,
+    /// True when this nearest fact lives in the shared base world model while
+    /// consolidating an isolated job sidecar: read-only dedup context only,
+    /// never mutated/confirmed/superseded in place.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub read_only: bool,
 }
 
-/// What sleep integration is told about staged facts.
-pub const SLEEP_PROMPT: &str = "FACT CONSOLIDATION:\nWorking memory stages candidate facts as it folds: claims it saw in a tool \
-result or heard from the operator. fact_staged_list shows them with the nearest facts already held. Settle each with \
-fact_consolidate: add it as a new fact (in the fitting model, about an entity when there is one, with its volatility and \
-archive evidence), update the nearest record with it, supersede a record it replaces (the old one is kept, marked replaced), \
-confirm a record it repeats (adding the new evidence), or drop it (not a fact, a passing remark, or already covered). When \
-unsure between update and add, add and link. A fact replaced is superseded, never deleted. Settle only on evidence.";
+/// A pending `fact_staged` candidate enriched with nearest held facts (and, for
+/// reported candidates lacking explicit evidence IDs, operator event excerpts
+/// from the same archive stretch).
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct PendingStaged {
+    pub id: i64,
+    pub statement: String,
+    pub basis: String,
+    pub evidence_ids: Vec<u64>,
+    pub from_event: u64,
+    pub through_event: u64,
+    pub nearest: Vec<NearestFact>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub operator_events: Vec<(u64, String)>,
+}
 
-/// Archive events that facts matching `query` cite as evidence, best fact
-/// first: the facts' wording as extra keys onto the archive, so a search in
-/// a fact's terms finds the events behind it.
-pub fn evidence_matching(memory: &Hippocampus, query: &str, max: usize) -> Result<Vec<u64>> {
-    let world = crate::world_model::path_for(memory);
+/// Load every pending `fact_staged` row and match it deterministically against
+/// current held facts (entity + BM25 + semantic when an embedder is reachable).
+#[cfg(test)]
+pub(crate) fn pending_staged(memory: &Hippocampus, world: &Path) -> Result<Vec<PendingStaged>> {
+    pending_staged_with_base(memory, world, None)
+}
+
+/// Load pending `fact_staged` rows strictly from `world`. When `read_only_base`
+/// is `Some(base)`, nearest-fact lookup also reads `base` (marking base-only
+/// hits `read_only: true`) so sidecar sleep avoids duplicating shared facts
+/// while never writing to `base`.
+pub(crate) fn pending_staged_with_base(
+    memory: &Hippocampus,
+    world: &Path,
+    read_only_base: Option<&Path>,
+) -> Result<Vec<PendingStaged>> {
     if !world.exists() {
         return Ok(Vec::new());
     }
-    let Some(expression) = crate::archive::match_expression(query, false) else { return Ok(Vec::new()) };
-    let mut db = crate::world_model::open(&world)?;
-    let records = load(&db)?;
-    sync(&mut db, &records)?;
-    let by_id: HashMap<&str, &Record> = records.iter().map(|(r, _)| (r.id.as_str(), r)).collect();
-    let matched: Vec<String> = db
-        .prepare("SELECT record_id FROM fact_text WHERE fact_text MATCH ?1 ORDER BY bm25(fact_text), rowid LIMIT ?2")?
-        .query_map(params![expression, (max * 2) as i64], |r| r.get(0))?
+    let db = crate::world_model::open(world)?;
+    ensure_staged(&db)?;
+    let rows: Vec<(i64, String, String, String, i64, i64)> = db
+        .prepare(
+            "SELECT id, statement, basis, evidence_json, from_event, through_event
+             FROM fact_staged WHERE state='staged' ORDER BY id",
+        )?
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })?
         .collect::<rusqlite::Result<_>>()?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let target_records = load(&db)?;
+    let target_ids: BTreeSet<String> = target_records.iter().map(|(r, _)| r.id.clone()).collect();
+    let mut by_id: HashMap<String, Record> =
+        target_records.into_iter().map(|(r, _)| (r.id.clone(), r)).collect();
+    drop(db);
+
+    let mut search_worlds = vec![(world.to_path_buf(), read_only_base.is_some())];
+    if let Some(base) = read_only_base
+        && base.exists()
+        && base != world
+    {
+        if let Ok(base_db) = crate::world_model::open(base)
+            && let Ok(base_records) = load(&base_db)
+        {
+            for (r, _) in base_records {
+                by_id.entry(r.id.clone()).or_insert(r);
+            }
+        }
+        search_worlds.push((base.to_path_buf(), false));
+    }
+
+    let embedder = crate::archive::Embedder::new().ok();
+    let mut use_semantic = embedder.is_some();
+    let is_base_world =
+        read_only_base.is_none() && world == crate::world_model::path_for(memory).as_path();
+    let base_excluded_ranges = if is_base_world {
+        crate::jobs::all_job_ranges(memory.last_event_id())
+    } else {
+        Vec::new()
+    };
+    let mut out = Vec::with_capacity(rows.len());
+
+    for (id, statement, basis, evidence_raw, from_ev, through_ev) in rows {
+        // Defense-in-depth for upgrades: base fact consolidation must never
+        // pick up any legacy `fact_staged` row overlapping a job span.
+        if !base_excluded_ranges.is_empty()
+            && staged_overlaps_ranges(from_ev, through_ev, &evidence_raw, &base_excluded_ranges)
+        {
+            continue;
+        }
+        let evidence_ids: Vec<u64> = serde_json::from_str(&evidence_raw).unwrap_or_default();
+        let from_event = from_ev.max(0) as u64;
+        let through_event = through_ev.max(0) as u64;
+        let args = Args {
+            query: statement.clone(),
+            subject: None,
+            since: None,
+            until: None,
+            include: Include::Current,
+            limit: 6,
+        };
+        let enc: std::result::Result<&dyn Encoder, String> = match (use_semantic, embedder.as_ref()) {
+            (true, Some(e)) => Ok(e),
+            _ => Err("embedder unavailable".into()),
+        };
+        let nearest = match find_in_worlds(memory, &args, Arms::All, enc, &search_worlds) {
+            Ok(found) => {
+                if use_semantic && !found.semantic_ran {
+                    // Embedder failed or timed out once; stick to instant SQLite entity+BM25 for the rest.
+                    use_semantic = false;
+                }
+                found
+                    .hits
+                    .into_iter()
+                    .filter(|hit| !hit.id.starts_with(STAGED))
+                    .take(5)
+                    .map(|hit| {
+                        let rec = by_id.get(&hit.id);
+                        let read_only = read_only_base.is_some() && !target_ids.contains(&hit.id);
+                        NearestFact {
+                            id: hit.id,
+                            model_id: hit.model_id,
+                            kind: hit.kind,
+                            title: hit.title,
+                            statement: hit.statement,
+                            status: hit.status,
+                            basis: rec.map(|r| r.basis.clone()).unwrap_or_else(|| "reported".into()),
+                            volatility: (!hit.volatility.is_empty()).then_some(hit.volatility),
+                            certainty: hit.certainty.to_string(),
+                            read_only,
+                        }
+                    })
+                    .collect()
+            }
+            Err(_) => Vec::new(),
+        };
+
+        let mut operator_events = Vec::new();
+        if evidence_ids.is_empty() && through_event >= from_event && through_event.saturating_sub(from_event) <= 64 {
+            let span_ids: Vec<u64> = (from_event..=through_event).collect();
+            if let Ok(events) = memory.get_events(&span_ids) {
+                for ev in events {
+                    if matches!(ev.speaker, Speaker::Operator)
+                        && !ev.content.trim().is_empty()
+                        && !ev.content.starts_with("[sleep]")
+                    {
+                        operator_events.push((ev.id, one_line(&ev.content, 240)));
+                        if operator_events.len() >= 4 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        out.push(PendingStaged {
+            id,
+            statement,
+            basis,
+            evidence_ids,
+            from_event,
+            through_event,
+            nearest,
+            operator_events,
+        });
+    }
+    Ok(out)
+}
+
+/// Group pending staged facts into bounded batches for parallel reconciliation,
+/// keeping items that share a top-1 nearest existing record in the same batch.
+pub(crate) fn group_staged_batches(items: Vec<PendingStaged>, batch_size: usize) -> Vec<Vec<PendingStaged>> {
+    let cap = batch_size.max(1);
+    let mut by_target: BTreeMap<String, Vec<PendingStaged>> = BTreeMap::new();
+    let mut unmatched: Vec<PendingStaged> = Vec::new();
+
+    for item in items {
+        if let Some(top) = item.nearest.first() {
+            by_target.entry(top.id.clone()).or_default().push(item);
+        } else {
+            unmatched.push(item);
+        }
+    }
+
+    let mut groups: Vec<Vec<PendingStaged>> = Vec::new();
+    for (_, mut cluster) in by_target {
+        while cluster.len() > cap {
+            let rest = cluster.split_off(cap);
+            groups.push(cluster);
+            cluster = rest;
+        }
+        groups.push(cluster);
+    }
+    for chunk in unmatched.chunks(cap) {
+        groups.push(chunk.to_vec());
+    }
+
+    // Pack small clusters together up to `cap` so worker batches stay well-utilized.
+    let mut batches: Vec<Vec<PendingStaged>> = Vec::new();
+    let mut current: Vec<PendingStaged> = Vec::new();
+    for group in groups {
+        if !current.is_empty() && current.len() + group.len() > cap {
+            batches.push(std::mem::take(&mut current));
+        }
+        current.extend(group);
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+/// Structured reconciliation decision returned by a sleep fact-consolidation worker.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SleepFactDecision {
+    pub staged: i64,
+    pub op: String,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub record_id: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub statement: Option<String>,
+    #[serde(default)]
+    pub basis: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub volatility: Option<String>,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub evidence_ids: Vec<u64>,
+    pub reason: String,
+}
+
+/// Strict JSON schema for one batch of sleep fact-consolidation decisions.
+pub(crate) fn sleep_decisions_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "operations": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "staged": {"type": "integer"},
+                        "op": {"type": "string", "enum": ["add", "update", "supersede", "confirm", "drop"]},
+                        "model_id": {"type": ["string", "null"]},
+                        "record_id": {"type": ["string", "null"]},
+                        "kind": {"type": ["string", "null"], "enum": ["claim", "observation", "event", "entity", null]},
+                        "title": {"type": ["string", "null"]},
+                        "statement": {"type": ["string", "null"]},
+                        "basis": {"type": ["string", "null"], "enum": ["observed", "reported", "inferred", "expressed", null]},
+                        "status": {"type": ["string", "null"], "enum": ["supported", "proposed", "unresolved", "contradicted", null]},
+                        "volatility": {"type": ["string", "null"], "enum": ["stable", "slow", "volatile", null]},
+                        "target": {"type": ["string", "null"]},
+                        "evidence_ids": {"type": "array", "items": {"type": "integer", "minimum": 1}},
+                        "reason": {"type": "string", "minLength": 1}
+                    },
+                    "required": [
+                        "staged", "op", "model_id", "record_id", "kind", "title", "statement",
+                        "basis", "status", "volatility", "target", "evidence_ids", "reason"
+                    ]
+                }
+            }
+        },
+        "required": ["operations"]
+    })
+}
+
+fn ensure_sleep_model(
+    world: &Path,
+    read_only_base: Option<&Path>,
+    preferred: Option<&str>,
+) -> Result<String> {
+    let db = crate::world_model::open(world)?;
+    if let Some(id) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM wm_models WHERE id=?1)", [id], |r| r.get(0))?;
+        if exists {
+            return Ok(id.to_string());
+        }
+        // When consolidating into a job sidecar, mirror an existing base model
+        // shell into the sidecar so job facts organize under the same category
+        // without ever writing to the base database.
+        if let Some(base) = read_only_base
+            && base.exists()
+            && let Ok(base_db) = crate::world_model::open(base)
+            && let Ok(Some((title, summary))) = base_db
+                .query_row(
+                    "SELECT title, summary FROM wm_models WHERE id=?1",
+                    [id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()
+        {
+            drop(base_db);
+            drop(db);
+            let _ = crate::world_model::define(world, id, &title, &summary, 0);
+            return Ok(id.to_string());
+        }
+    }
+    let has_general: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM wm_models WHERE id='general')", [], |r| r.get(0))?;
+    drop(db);
+    if !has_general {
+        let _ = crate::world_model::define(
+            world,
+            "general",
+            "General",
+            "Durable facts consolidated during sleep",
+            0,
+        );
+    }
+    Ok("general".to_string())
+}
+
+fn valid_slug(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 120
+        && !id.starts_with("legacy:")
+        && !id.starts_with(STAGED)
+        && id.bytes().all(|c| c.is_ascii_alphanumeric() || b"_:-.".contains(&c))
+}
+
+fn id_exists_in(world: &Path, read_only_base: Option<&Path>, id: &str) -> Result<bool> {
+    if read_record(world, id)?.is_some() {
+        return Ok(true);
+    }
+    if let Some(base) = read_only_base
+        && base.exists()
+        && base != world
+        && read_record(base, id)?.is_some()
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn unique_record_id(
+    world: &Path,
+    read_only_base: Option<&Path>,
+    preferred: Option<&str>,
+    statement: &str,
+) -> Result<String> {
+    if let Some(raw) = preferred.map(str::trim).filter(|s| valid_slug(s))
+        && !id_exists_in(world, read_only_base, raw)?
+    {
+        return Ok(raw.to_string());
+    }
+    let base = format!("fact-{}", &digest(statement)[..12]);
+    if !id_exists_in(world, read_only_base, &base)? {
+        return Ok(base);
+    }
+    for n in 2..=10_000 {
+        let candidate = format!("{base}-{n}");
+        if !id_exists_in(world, read_only_base, &candidate)? {
+            return Ok(candidate);
+        }
+    }
+    Err("could not allocate unique fact record id".into())
+}
+
+fn validated_evidence(memory: &Hippocampus, primary: &[u64], fallback: &[u64]) -> Result<(Vec<u64>, Option<String>)> {
+    let raw = if primary.is_empty() { fallback } else { primary };
+    let mut ids = Vec::new();
+    let mut seen = BTreeSet::new();
+    for &id in raw {
+        if id > 0 && seen.insert(id) {
+            ids.push(id);
+        }
+    }
+    let events = if ids.is_empty() { Vec::new() } else { memory.get_events(&ids)? };
+    let by_id: HashMap<u64, _> = events.into_iter().map(|e| (e.id, e)).collect();
+    let mut valid = Vec::new();
+    let mut first_ts: Option<String> = None;
+    for id in ids {
+        if let Some(ev) = by_id.get(&id) {
+            if first_ts.is_none() && DateTime::parse_from_rfc3339(&ev.timestamp).is_ok() {
+                first_ts = Some(ev.timestamp.clone());
+            }
+            valid.push(id);
+        }
+    }
+    Ok((valid, first_ts))
+}
+
+fn clean_volatility(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|v| VOLATILITIES.contains(v))
+        .map(str::to_owned)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_new_record(
+    world: &Path,
+    read_only_base: Option<&Path>,
+    model_id: String,
+    preferred_id: Option<&str>,
+    kind: Option<&str>,
+    title: Option<&str>,
+    statement: &str,
+    basis: &str,
+    status: Option<&str>,
+    volatility: Option<&str>,
+    evidence_ids: Vec<u64>,
+    first_ts: Option<String>,
+) -> Result<Record> {
+    let id = unique_record_id(world, read_only_base, preferred_id, statement)?;
+    let kind = match kind.map(str::trim) {
+        Some("entity") => "entity",
+        Some("observation") => "observation",
+        Some("event") => "event",
+        _ => "claim",
+    };
+    let mut basis = match basis.trim() {
+        "observed" => "observed",
+        "inferred" => "inferred",
+        "expressed" => "expressed",
+        _ => "reported",
+    };
+    let mut status = match status.map(str::trim) {
+        Some("supported") => "supported",
+        Some("unresolved") => "unresolved",
+        Some("proposed") => "proposed",
+        _ => if evidence_ids.is_empty() { "proposed" } else { "supported" },
+    };
+    if evidence_ids.is_empty() {
+        if basis == "observed" {
+            basis = "reported";
+        }
+        if status == "supported" {
+            status = "proposed";
+        }
+    }
+    let observed_at = if matches!(kind, "observation" | "event") {
+        Some(first_ts.unwrap_or_else(|| Utc::now().to_rfc3339()))
+    } else {
+        first_ts
+    };
+    let title = title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| one_line(t, 200))
+        .unwrap_or_else(|| one_line(statement, 80));
+    Ok(Record {
+        id,
+        model_id,
+        kind: kind.to_string(),
+        title,
+        statement: statement.trim().chars().take(11_000).collect(),
+        basis: basis.to_string(),
+        status: status.to_string(),
+        supporting_evidence_ids: evidence_ids,
+        observed_at,
+        volatility: clean_volatility(volatility),
+        ..Default::default()
+    })
+}
+
+/// Apply one sleep fact-consolidation decision atomically against `world_model`
+/// and settle the corresponding `fact_staged` row.
+#[cfg(test)]
+pub(crate) fn apply_sleep_decision(
+    memory: &Hippocampus,
+    world: &Path,
+    decision: SleepFactDecision,
+) -> Result<Option<String>> {
+    apply_sleep_decision_with_base(memory, world, None, decision)
+}
+
+/// Apply one sleep fact-consolidation decision strictly against `world`.
+///
+/// When `read_only_base` is `Some(base)` (job sidecar consolidation), `base` is
+/// NEVER mutated: if a worker emits `confirm` on a base-only fact ID, the
+/// staged item is cleanly settled as dropped (already held in base); if it
+/// emits `update` or `supersede` on a base-only fact ID, a fresh job-scoped
+/// record is written into `world` instead, guaranteeing zero leakage or
+/// mutation of shared memory.
+pub(crate) fn apply_sleep_decision_with_base(
+    memory: &Hippocampus,
+    world: &Path,
+    read_only_base: Option<&Path>,
+    decision: SleepFactDecision,
+) -> Result<Option<String>> {
+    let db = crate::world_model::open(world)?;
+    ensure_staged(&db)?;
+    let row: Option<(String, String, String, String)> = db
+        .query_row(
+            "SELECT statement, basis, evidence_json, state FROM fact_staged WHERE id=?1",
+            [decision.staged],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    drop(db);
+
+    let Some((staged_statement, staged_basis, staged_ev_json, state)) = row else {
+        return Err(format!("no staged fact {}", decision.staged).into());
+    };
+    if state != "staged" {
+        return Ok(None);
+    }
+    let staged_evidence: Vec<u64> = serde_json::from_str(&staged_ev_json).unwrap_or_default();
+    let (evidence_ids, first_ts) = validated_evidence(memory, &decision.evidence_ids, &staged_evidence)?;
+    let reason_clean = decision.reason.trim();
+    let reason = if reason_clean.is_empty() {
+        format!("sleep consolidation (staged fact {})", decision.staged)
+    } else {
+        format!("{} (staged fact {})", one_line(reason_clean, 3000), decision.staged)
+    };
+    let statement = decision
+        .statement
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(staged_statement.trim());
+    let basis = decision
+        .basis
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(staged_basis.trim());
+
+    let read_base_target = |target: &str| -> Result<Option<Record>> {
+        let Some(base) = read_only_base else { return Ok(None) };
+        if !base.exists() || base == world {
+            return Ok(None);
+        }
+        Ok(read_record(base, target)?.map(|(r, _)| r))
+    };
+
+    let written = match decision.op.as_str() {
+        "drop" => None,
+        "confirm" => {
+            let target = decision
+                .target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("confirm requires target")?;
+            match read_record(world, target)? {
+                Some((mut record, revision)) => {
+                    let mut added_any = false;
+                    for id in evidence_ids {
+                        if !record.supporting_evidence_ids.contains(&id) && !record.counterevidence_ids.contains(&id) {
+                            record.supporting_evidence_ids.push(id);
+                            added_any = true;
+                        }
+                    }
+                    if added_any {
+                        crate::world_model::put(world, record, revision, &reason, memory)?;
+                    }
+                    Some(target.to_string())
+                }
+                None if read_base_target(target)?.is_some() => {
+                    // Never mutate a shared base record during job-sidecar consolidation.
+                    None
+                }
+                None => return Err(format!("no target record {target}").into()),
+            }
+        }
+        "update" => {
+            let target = decision
+                .target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("update requires target")?;
+            match read_record(world, target)? {
+                Some((mut record, revision)) => {
+                    if !statement.is_empty() {
+                        record.statement = statement.chars().take(11_000).collect();
+                    }
+                    if let Some(title) = decision.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                        record.title = one_line(title, 200);
+                    }
+                    if let Some(vol) = clean_volatility(decision.volatility.as_deref()) {
+                        record.volatility = Some(vol);
+                    }
+                    for id in evidence_ids {
+                        if !record.supporting_evidence_ids.contains(&id) && !record.counterevidence_ids.contains(&id) {
+                            record.supporting_evidence_ids.push(id);
+                        }
+                    }
+                    if let Some(status) = decision.status.as_deref().map(str::trim)
+                        && matches!(status, "supported" | "proposed" | "unresolved")
+                        && (status != "supported" || !record.supporting_evidence_ids.is_empty())
+                    {
+                        record.status = status.to_string();
+                    }
+                    crate::world_model::put(world, record, revision, &reason, memory)?;
+                    Some(target.to_string())
+                }
+                None => {
+                    // If targeting a read-only base record from a job sidecar, write a new
+                    // sidecar-only record instead of touching base world_model.sqlite3.
+                    let base_rec = read_base_target(target)?
+                        .ok_or_else(|| format!("no target record {target}"))?;
+                    let model_id = ensure_sleep_model(
+                        world,
+                        read_only_base,
+                        decision.model_id.as_deref().or(Some(&base_rec.model_id)),
+                    )?;
+                    let record = build_new_record(
+                        world,
+                        read_only_base,
+                        model_id,
+                        decision.record_id.as_deref(),
+                        decision.kind.as_deref().or(Some(&base_rec.kind)),
+                        decision.title.as_deref().or(Some(&base_rec.title)),
+                        statement,
+                        basis,
+                        decision.status.as_deref(),
+                        decision.volatility.as_deref().or(base_rec.volatility.as_deref()),
+                        evidence_ids,
+                        first_ts,
+                    )?;
+                    let id = record.id.clone();
+                    crate::world_model::put(world, record, 0, &reason, memory)?;
+                    Some(id)
+                }
+            }
+        }
+        "supersede" => {
+            let target = decision
+                .target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("supersede requires target")?;
+            match read_record(world, target)? {
+                Some((mut old, revision)) => {
+                    let model_id = ensure_sleep_model(
+                        world,
+                        read_only_base,
+                        decision.model_id.as_deref().or(Some(&old.model_id)),
+                    )?;
+                    let new_record = build_new_record(
+                        world,
+                        read_only_base,
+                        model_id,
+                        decision.record_id.as_deref(),
+                        decision.kind.as_deref().or(Some(&old.kind)),
+                        decision.title.as_deref(),
+                        statement,
+                        basis,
+                        decision.status.as_deref(),
+                        decision.volatility.as_deref().or(old.volatility.as_deref()),
+                        evidence_ids,
+                        first_ts,
+                    )?;
+                    let new_id = new_record.id.clone();
+                    let ended = new_record.valid_from.clone().unwrap_or_else(|| Utc::now().to_rfc3339());
+                    crate::world_model::put(world, new_record, 0, &reason, memory)?;
+                    old.superseded_by = Some(new_id.clone());
+                    old.valid_until = Some(ended);
+                    old.status = "retired".into();
+                    crate::world_model::put(world, old, revision, &format!("replaced by {new_id}: {reason}"), memory)?;
+                    Some(new_id)
+                }
+                None => {
+                    // Never retire or modify a read-only base record from a job sidecar:
+                    // record the job-scoped update as a new sidecar record only.
+                    let base_rec = read_base_target(target)?
+                        .ok_or_else(|| format!("no target record {target}"))?;
+                    let model_id = ensure_sleep_model(
+                        world,
+                        read_only_base,
+                        decision.model_id.as_deref().or(Some(&base_rec.model_id)),
+                    )?;
+                    let new_record = build_new_record(
+                        world,
+                        read_only_base,
+                        model_id,
+                        decision.record_id.as_deref(),
+                        decision.kind.as_deref().or(Some(&base_rec.kind)),
+                        decision.title.as_deref(),
+                        statement,
+                        basis,
+                        decision.status.as_deref(),
+                        decision.volatility.as_deref().or(base_rec.volatility.as_deref()),
+                        evidence_ids,
+                        first_ts,
+                    )?;
+                    let new_id = new_record.id.clone();
+                    crate::world_model::put(world, new_record, 0, &reason, memory)?;
+                    Some(new_id)
+                }
+            }
+        }
+        "add" => {
+            let model_id = ensure_sleep_model(world, read_only_base, decision.model_id.as_deref())?;
+            let record = build_new_record(
+                world,
+                read_only_base,
+                model_id,
+                decision.record_id.as_deref(),
+                decision.kind.as_deref(),
+                decision.title.as_deref(),
+                statement,
+                basis,
+                decision.status.as_deref(),
+                decision.volatility.as_deref(),
+                evidence_ids,
+                first_ts,
+            )?;
+            let id = record.id.clone();
+            crate::world_model::put(world, record, 0, &reason, memory)?;
+            Some(id)
+        }
+        other => return Err(format!("unknown sleep fact op {other:?}").into()),
+    };
+
+    let next_state = if written.is_some() { "consolidated" } else { "dropped" };
+    settle_staged(world, decision.staged, next_state, written.as_deref(), reason_clean)?;
+    if read_only_base.is_some() {
+        crate::jobs::restrict_sidecar_permissions(world);
+    }
+    Ok(written)
+}
+
+/// Archive events that facts matching `query` cite as evidence, best fact
+/// first: the facts' wording as extra keys onto the archive, so a search in
+/// a fact's terms finds the events behind it. Searches base + open job sidecar.
+pub fn evidence_matching(memory: &Hippocampus, query: &str, max: usize) -> Result<Vec<u64>> {
+    let Some(expression) = crate::archive::match_expression(query, false) else { return Ok(Vec::new()) };
     let mut events = Vec::new();
-    for id in matched {
-        for event in by_id.get(id.as_str()).map(|r| r.supporting_evidence_ids.clone()).unwrap_or_default() {
-            if !events.contains(&event) {
-                events.push(event);
+    for (world, _) in active_worlds(memory) {
+        if !world.exists() {
+            continue;
+        }
+        let mut db = crate::world_model::open(&world)?;
+        let records = load(&db)?;
+        sync(&mut db, &records)?;
+        let by_id: HashMap<&str, &Record> = records.iter().map(|(r, _)| (r.id.as_str(), r)).collect();
+        let matched: Vec<String> = db
+            .prepare("SELECT record_id FROM fact_text WHERE fact_text MATCH ?1 ORDER BY bm25(fact_text), rowid LIMIT ?2")?
+            .query_map(params![&expression, (max * 2) as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for id in matched {
+            for event in by_id.get(id.as_str()).map(|r| r.supporting_evidence_ids.clone()).unwrap_or_default() {
+                if !events.contains(&event) {
+                    events.push(event);
+                }
+            }
+            if events.len() >= max {
+                break;
             }
         }
         if events.len() >= max {
@@ -1752,5 +2701,191 @@ mod tests {
         f.put(json!({"id":"tea","model_id":"lab","kind":"claim","title":"Tea","statement":"The operator drinks green tea.",
             "basis":"observed","status":"supported","supporting_evidence_ids":[seen]}));
         assert_eq!(stage(&f.world(), &[candidate("The operator drinks green tea.", "observed", vec![seen])]).unwrap(), 0);
+    }
+
+    #[test]
+    fn sleep_fact_consolidation_handles_add_confirm_update_supersede_drop_and_resume() {
+        let mut f = Fixture::new();
+        f.memory.remember_s0ma("[tool:ssh] host alpha listens on 8080".into()).unwrap();
+        let ev1 = f.memory.last_event_id();
+        f.memory.remember_operator("Actually alpha moved to port 9090 today.".into()).unwrap();
+        let ev2 = f.memory.last_event_id();
+        f.memory.remember_s0ma("[tool:ssh] host alpha confirmed on 9090".into()).unwrap();
+        let ev3 = f.memory.last_event_id();
+
+        stage(
+            &f.world(),
+            &[
+                Candidate {
+                    statement: "Host alpha listens on port 8080.".into(),
+                    basis: "observed",
+                    evidence: vec![ev1],
+                    from_event: ev1,
+                    through_event: ev1,
+                },
+                Candidate {
+                    statement: "Host alpha moved to port 9090.".into(),
+                    basis: "reported",
+                    evidence: vec![],
+                    from_event: ev2,
+                    through_event: ev2,
+                },
+                Candidate {
+                    statement: "Host alpha confirmed listening on 9090.".into(),
+                    basis: "observed",
+                    evidence: vec![ev3],
+                    from_event: ev3,
+                    through_event: ev3,
+                },
+                Candidate {
+                    statement: "Just a passing remark not worth keeping.".into(),
+                    basis: "reported",
+                    evidence: vec![ev2],
+                    from_event: ev2,
+                    through_event: ev2,
+                },
+            ],
+        )
+        .unwrap();
+
+        let pending = pending_staged(&f.memory, &f.world()).unwrap();
+        assert_eq!(pending.len(), 4);
+        // Reported item with empty evidence_ids gets operator_events populated from its stretch.
+        assert_eq!(pending[1].operator_events.len(), 1);
+        assert_eq!(pending[1].operator_events[0].0, ev2);
+
+        // Grouping respects batch size.
+        let batches = group_staged_batches(pending.clone(), 2);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), 4);
+
+        // 1. Add first fact into an unknown model -> auto-creates "general".
+        let id1 = apply_sleep_decision(
+            &f.memory,
+            &f.world(),
+            SleepFactDecision {
+                staged: pending[0].id,
+                op: "add".into(),
+                model_id: Some("missing-model".into()),
+                record_id: Some("alpha-port-old".into()),
+                kind: Some("observation".into()),
+                title: Some("Alpha port".into()),
+                statement: None,
+                basis: None,
+                status: Some("supported".into()),
+                volatility: Some("volatile".into()),
+                target: None,
+                evidence_ids: vec![],
+                reason: "observed port".into(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(id1, "alpha-port-old");
+        let (rec1, _) = read_record(&f.world(), &id1).unwrap().unwrap();
+        assert_eq!(rec1.model_id, "general");
+        assert_eq!(rec1.supporting_evidence_ids, vec![ev1]);
+
+        // 2. Supersede with ev2 from operator_events.
+        let id2 = apply_sleep_decision(
+            &f.memory,
+            &f.world(),
+            SleepFactDecision {
+                staged: pending[1].id,
+                op: "supersede".into(),
+                model_id: Some("lab".into()),
+                record_id: Some("alpha-port-new".into()),
+                kind: Some("claim".into()),
+                title: Some("Alpha port".into()),
+                statement: Some("Host alpha listens on port 9090.".into()),
+                basis: Some("reported".into()),
+                status: Some("supported".into()),
+                volatility: Some("volatile".into()),
+                target: Some(id1.clone()),
+                evidence_ids: vec![ev2],
+                reason: "port changed".into(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(id2, "alpha-port-new");
+        let (old_after, _) = read_record(&f.world(), &id1).unwrap().unwrap();
+        assert_eq!(old_after.status, "retired");
+        assert_eq!(old_after.superseded_by.as_deref(), Some("alpha-port-new"));
+
+        // 3. Confirm adds ev3 cleanly without requiring a stale revision parameter.
+        let confirmed = apply_sleep_decision(
+            &f.memory,
+            &f.world(),
+            SleepFactDecision {
+                staged: pending[2].id,
+                op: "confirm".into(),
+                model_id: None,
+                record_id: None,
+                kind: None,
+                title: None,
+                statement: None,
+                basis: None,
+                status: None,
+                volatility: None,
+                target: Some(id2.clone()),
+                evidence_ids: vec![ev3],
+                reason: "re-observed".into(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(confirmed, id2);
+        let (rec2, _) = read_record(&f.world(), &id2).unwrap().unwrap();
+        assert_eq!(rec2.supporting_evidence_ids, vec![ev2, ev3]);
+
+        // 4. Drop settles the fourth staged row.
+        let dropped = apply_sleep_decision(
+            &f.memory,
+            &f.world(),
+            SleepFactDecision {
+                staged: pending[3].id,
+                op: "drop".into(),
+                model_id: None,
+                record_id: None,
+                kind: None,
+                title: None,
+                statement: None,
+                basis: None,
+                status: None,
+                volatility: None,
+                target: None,
+                evidence_ids: vec![],
+                reason: "passing remark".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(dropped, None);
+
+        // Resume: no pending staged facts remain; re-applying an already-settled row is a no-op.
+        assert!(pending_staged(&f.memory, &f.world()).unwrap().is_empty());
+        assert_eq!(
+            apply_sleep_decision(
+                &f.memory,
+                &f.world(),
+                SleepFactDecision {
+                    staged: pending[0].id,
+                    op: "drop".into(),
+                    model_id: None,
+                    record_id: None,
+                    kind: None,
+                    title: None,
+                    statement: None,
+                    basis: None,
+                    status: None,
+                    volatility: None,
+                    target: None,
+                    evidence_ids: vec![],
+                    reason: "retry".into(),
+                },
+            )
+            .unwrap(),
+            None
+        );
     }
 }

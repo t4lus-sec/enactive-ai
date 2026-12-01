@@ -304,7 +304,13 @@ pub(crate) fn round(root: &Path, dir: &str, state: &mut SyncState, run: Run) -> 
         *state = SyncState { remote_dir: dir.to_string(), ..SyncState::default() };
     }
     std::fs::create_dir_all(root).map_err(|error| format!("cannot make {}: {error}", root.display()))?;
-    let mut remote: BTreeMap<String, RemoteFile> = crate::share::files::list(dir, run)?
+    let remote_entries = crate::share::files::list(dir, run)?;
+    let mut remote_dirs: Vec<String> = remote_entries
+        .iter()
+        .filter(|entry| entry.dir)
+        .map(|entry| entry.path.clone())
+        .collect();
+    let mut remote: BTreeMap<String, RemoteFile> = remote_entries
         .into_iter()
         .filter(|entry| !entry.dir)
         .map(|entry| (entry.path, RemoteFile { stamp: entry.stamp, bytes: entry.bytes }))
@@ -317,6 +323,47 @@ pub(crate) fn round(root: &Path, dir: &str, state: &mut SyncState, run: Run) -> 
     let paths: BTreeSet<String> = local.keys().chain(remote.keys()).chain(state.files.keys()).cloned().collect();
     for path in paths {
         let (here, there) = (local.get(&path), remote.get(&path));
+        // Projects (and their boards) linked to a paused or closed job stay
+        // intact in the operator's ~/s0ma-share, never upload to the VM, and
+        // are removed from /share on the VM until the job is resumed.
+        if crate::projects::is_blocked_share_path(&path) {
+            if let Some(there) = there {
+                let base = state.files.get(&path).cloned();
+                // Pull any last-second remote-only or newer remote edit into
+                // the operator's folder before removing from the VM.
+                if there.bytes <= MAX_BYTES {
+                    match (here, base.as_ref()) {
+                        (None, _) => {
+                            let _ = download(root, dir, &path, None, there, state, run);
+                        }
+                        (Some(here), Some(base)) if there.stamp != base.remote && here.sig == base.local => {
+                            let _ = download(root, dir, &path, Some(here), there, state, run);
+                        }
+                        (Some(_), Some(base)) if there.stamp != base.remote => {
+                            if let Ok(read) = crate::share::files::read(dir, &path, MAX_BYTES, true, run) {
+                                let kept = beside(&path, |cand| {
+                                    local.contains_key(cand) || remote.contains_key(cand) || root.join(cand).exists()
+                                });
+                                let _ = put_local(&root.join(&kept), &read.bytes, None);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                match crate::share::files::remove(dir, &path, Some(&there.stamp), run) {
+                    Ok(()) => {
+                        state.files.remove(&path);
+                        forget_base(root, &path);
+                    }
+                    Err(WriteError::Changed) => {}
+                    Err(WriteError::Failed(error)) => did.push(format!("{path}: {error}")),
+                }
+            } else {
+                state.files.remove(&path);
+                forget_base(root, &path);
+            }
+            continue;
+        }
         if here.is_some_and(|file| file.bytes > MAX_BYTES) || there.is_some_and(|file| file.bytes > MAX_BYTES) {
             continue;
         }
@@ -371,6 +418,14 @@ pub(crate) fn round(root: &Path, dir: &str, state: &mut SyncState, run: Run) -> 
             Ok(Some(line)) => did.push(line),
             Ok(None) => {}
             Err(error) => did.push(format!("{path}: {error}")),
+        }
+    }
+    // Remove empty remote directories left behind after removing blocked
+    // project/board files from the VM (deepest first).
+    remote_dirs.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
+    for remote_dir in remote_dirs {
+        if crate::projects::is_blocked_share_path(&remote_dir) {
+            let _ = crate::share::files::remove(dir, &remote_dir, None, run);
         }
     }
     state.primed = true;
@@ -498,8 +553,15 @@ fn moves(
 ) {
     let bases: Vec<(String, Synced)> = state.files.iter().map(|(path, base)| (path.clone(), base.clone())).collect();
     for (from, base) in bases {
+        if crate::projects::is_blocked_share_path(&from) {
+            continue;
+        }
         let (here, there) = (local.get(&from), remote.get(&from));
-        let new_here = |path: &String| !state.files.contains_key(path) && !remote.contains_key(path);
+        let new_here = |path: &String| {
+            !state.files.contains_key(path)
+                && !remote.contains_key(path)
+                && !crate::projects::is_blocked_share_path(path)
+        };
         // Moved here: there, the same.
         if here.is_none() && there.is_some_and(|there| there.stamp == base.remote) {
             let to: Vec<String> = local.iter().filter(|(path, file)| file.sig == base.local && new_here(path)).map(|(path, _)| path.clone()).collect();
@@ -527,7 +589,11 @@ fn moves(
         // Moved there: here, the same.
         if there.is_none() && here.is_some_and(|here| here.sig == base.local) {
             let identity = crate::share::files::identity(&base.remote).to_string();
-            let new_there = |path: &String| !state.files.contains_key(path) && !local.contains_key(path);
+            let new_there = |path: &String| {
+                !state.files.contains_key(path)
+                    && !local.contains_key(path)
+                    && !crate::projects::is_blocked_share_path(path)
+            };
             let to: Vec<String> = remote
                 .iter()
                 .filter(|(path, file)| crate::share::files::identity(&file.stamp) == identity && new_there(path))
@@ -1049,5 +1115,47 @@ mod tests {
         pair.round();
         assert!(pair.here.get("projects/calc/.folder").contains("archived"));
         let _ = crate::share::files::take_note();
+    }
+
+    #[test]
+    fn paused_job_project_is_removed_from_vm_and_restored_on_resume() {
+        let _notes = NOTES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut pair = Pair::new("sync-job-pause");
+        let data = std::env::temp_dir().join(format!("s0ma-sync-job-data-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let memory = crate::hippocampus::Hippocampus::new(data.join("hippocampus.jsonl")).unwrap();
+        let projects_root = Path::new(&pair.here.0).join("projects");
+        std::fs::create_dir_all(&projects_root).unwrap();
+        crate::projects::set_for_test(Some(projects_root), &data);
+        crate::jobs::init(&data);
+
+        crate::jobs::handle_operator_command(&memory, "/job start alpha").unwrap().unwrap();
+        pair.here.put("projects/billing/index.md", "# Billing\nConfidential\n");
+        pair.here.put("projects/public/index.md", "# Public\nVisible\n");
+        crate::jobs::handle_operator_command(&memory, "/job link alpha billing").unwrap().unwrap();
+
+        // While job is open: both projects sync to the VM.
+        pair.round();
+        assert!(exists(&pair.there, "projects/billing/index.md"));
+        assert!(exists(&pair.there, "projects/public/index.md"));
+
+        // Pause job: `billing` is removed from VM `/share` while local stays intact;
+        // `public` stays synced on both sides.
+        crate::jobs::handle_operator_command(&memory, "/job pause alpha").unwrap().unwrap();
+        pair.round();
+        assert!(!exists(&pair.there, "projects/billing/index.md"), "paused project removed from VM");
+        assert!(exists(&pair.here, "projects/billing/index.md"), "operator copy stays intact");
+        assert!(exists(&pair.there, "projects/public/index.md"), "unrelated project untouched");
+
+        // Resume job: `billing` mirrors back to the VM automatically.
+        crate::jobs::handle_operator_command(&memory, "/job resume alpha").unwrap().unwrap();
+        pair.round();
+        assert!(exists(&pair.there, "projects/billing/index.md"), "resumed project restored to VM");
+
+        let _ = crate::share::files::take_note();
+        crate::projects::set_for_test(None, &data);
+        crate::jobs::clear_for_test();
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

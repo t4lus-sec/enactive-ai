@@ -1533,6 +1533,92 @@ fn journal_to(path: &Path, record: &serde_json::Value) -> Result<u64, Box<dyn Er
 /// checks the run and the reference and says so when they do not match), so a
 /// stale reference fails cleanly instead of reading someone else's result. A
 /// close is refused mid-turn anyway, so there should be no run in flight.
+/// Read-only snapshot of journal lines whose timestamp falls inside `windows`,
+/// captured before a job pauses so resuming puts them back.
+pub(crate) fn snapshot_journal_windows(
+    windows: &[(chrono::DateTime<chrono::Local>, chrono::DateTime<chrono::Local>)],
+) -> Result<Vec<String>, Box<dyn Error>> {
+    if windows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _guard = JOURNAL_LOCK.lock().map_err(|_| "journal lock poisoned")?;
+    let Some(path) = JOURNAL.get() else { return Ok(Vec::new()) };
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text = std::fs::read_to_string(path)?;
+    let mut matched = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let inside = serde_json::from_str::<serde_json::Value>(line)
+            .ok()
+            .and_then(|record| record.get("at")?.as_str().map(str::to_owned))
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())
+            .is_some_and(|at| windows.iter().any(|(from, to)| at >= *from && at <= *to));
+        if inside {
+            matched.push(line.to_owned());
+        }
+    }
+    Ok(matched)
+}
+
+/// Put journal lines captured by `snapshot_journal_windows` back into
+/// `subagent_events.jsonl` in timestamp order, deduplicating exact lines so
+/// repeated restores stay idempotent.
+pub(crate) fn restore_journal_records(records: &[String]) -> Result<usize, Box<dyn Error>> {
+    if records.is_empty() {
+        return Ok(0);
+    }
+    let _guard = JOURNAL_LOCK.lock().map_err(|_| "journal lock poisoned")?;
+    let Some(path) = JOURNAL.get() else { return Ok(0) };
+    let mut lines: Vec<String> = if path.exists() {
+        std::fs::read_to_string(path)?
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(str::to_owned)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut existing: std::collections::HashSet<String> = lines.iter().cloned().collect();
+    let mut added = 0;
+    for record in records {
+        let single = record.trim_end_matches(['\r', '\n']);
+        if single.trim().is_empty() || single.contains('\n') {
+            continue;
+        }
+        if existing.insert(single.to_owned()) {
+            lines.push(single.to_owned());
+            added += 1;
+        }
+    }
+    if added == 0 {
+        return Ok(0);
+    }
+    let stamp_of = |line: &str| {
+        serde_json::from_str::<serde_json::Value>(line)
+            .ok()
+            .and_then(|record| record.get("at")?.as_str().map(str::to_owned))
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())
+            .map(|at| at.timestamp_nanos_opt().unwrap_or(i64::MAX))
+    };
+    let mut indexed: Vec<(Option<i64>, usize, String)> = lines
+        .into_iter()
+        .enumerate()
+        .map(|(idx, line)| (stamp_of(&line), idx, line))
+        .collect();
+    indexed.sort_by_key(|(ts, idx, _)| (ts.unwrap_or(i64::MAX), *idx));
+    let mut out = String::new();
+    for (_, _, line) in indexed {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    crate::util::write_atomic(path, out.as_bytes())?;
+    Ok(added)
+}
+
 pub(crate) fn forget_journal_windows(
     windows: &[(chrono::DateTime<chrono::Local>, chrono::DateTime<chrono::Local>)],
 ) -> Result<usize, Box<dyn Error>> {
@@ -1623,8 +1709,20 @@ fn bounded_text(text: &str, limit: usize) -> String {
 
 fn visible_result(result: &WorkerResult) -> serde_json::Value {
     let mut value = serde_json::to_value(result).expect("serializable worker result");
-    value["result"] = json!(bounded_text(&result.result, 4000));
-    value["error"] = json!(result.error.as_ref().map(|e| bounded_text(e, 512)));
+    let safe_result = if crate::jobs::blocks_tool_output(&result.result) {
+        crate::jobs::blocked_tool_output_result()
+    } else {
+        bounded_text(&result.result, 4000)
+    };
+    let safe_error = result.error.as_ref().map(|e| {
+        if crate::jobs::blocks_tool_output(e) {
+            crate::jobs::blocked_tool_output_result()
+        } else {
+            bounded_text(e, 512)
+        }
+    });
+    value["result"] = json!(safe_result);
+    value["error"] = json!(safe_error);
     value["archive"] = json!("subagent_events.jsonl");
     value
 }
@@ -1884,7 +1982,26 @@ fn run_worker(task: &Task, index: usize, batch: &str, cancel: &AtomicBool, budge
                 messages.push(Message::user(notice));
                 continue;
             }
-            messages.push(Message::assistant_with_tools(response.content, response.tool_calls.clone())
+            let blocked_calls: std::collections::HashSet<String> = response
+                .tool_calls
+                .iter()
+                .filter(|call| crate::jobs::blocks_tool_call(call))
+                .map(|call| call.id.clone())
+                .collect();
+            let recorded_calls: Vec<ToolCall> = response
+                .tool_calls
+                .iter()
+                .map(|call| {
+                    if blocked_calls.contains(&call.id) {
+                        let mut redacted = call.clone();
+                        redacted.function.arguments = crate::jobs::redacted_call_arguments();
+                        redacted
+                    } else {
+                        call.clone()
+                    }
+                })
+                .collect();
+            messages.push(Message::assistant_with_tools(response.content, recorded_calls)
                 .with_reasoning(response.reasoning_content));
             let batch_len = response.tool_calls.len();
             let mut over_budget = false;
@@ -1896,7 +2013,9 @@ fn run_worker(task: &Task, index: usize, batch: &str, cancel: &AtomicBool, budge
                     messages.push(Message::tool(call.id.clone(), json!({"ok": false, "executed": false,
                         "error": "not executed: the worker's context budget was exhausted earlier in this batch; \
 re-issue this call if it is still needed"}).to_string()));
-                    journal(&json!({"run_id": result.run_id, "event": "tool_call_skipped", "turn": turn, "call": &call}))?;
+                    if !blocked_calls.contains(&call.id) && !crate::jobs::blocks_tool_call(&call) {
+                        journal(&json!({"run_id": result.run_id, "event": "tool_call_skipped", "turn": turn, "call": &call}))?;
+                    }
                     continue;
                 }
                 if cancel.load(Ordering::SeqCst) { return Err("cancelled".into()); }
@@ -1921,38 +2040,50 @@ re-issue this call if it is still needed"}).to_string()));
                 // a call refused before it ran is keyed as the model wrote it.
                 let mut key_arguments = call.function.arguments.clone();
                 let call_started = Instant::now();
-                crate::subagent::feed::push(&run_id, crate::subagent::feed::Item::Call {
-                    name: call.function.name.clone(), arguments: call.function.arguments.clone() });
-                let output = match scoped_call(&call, archive.is_some()) {
-                    Err(e) => json!({"ok": false, "error": e.to_string()}).to_string(),
-                    Ok(scoped) => {
-                        key_arguments = scoped.function.arguments.clone();
-                        audit(tx, json!({"run_id": result.run_id, "event": "tool_started", "call": &scoped}))?;
-                        if cancel.load(Ordering::SeqCst) { return Err("cancelled".into()); }
-                        let name = scoped.function.name.as_str();
-                        if name == "vm_exec" || name.starts_with("shell_") { shell.netbox = true; }
-                        let execution = if matches!(name,"skill_list"|"skill_read") {
-                            crate::skills::execute(&scoped)
-                        } else if name == "result_read" {
-                            // A digest's id puts its originals back in place.
-                            match read_ref(&scoped.function.arguments).filter(|id| folder.is_digest(id)) {
-                                Some(id) => {
-                                    let expanded = folder.expand(&mut messages, &id);
-                                    journal(&json!({"run_id": result.run_id, "event": "fold_expanded", "turn": turn, "digest": &id}))?;
-                                    Ok(expanded.map_or_else(|| json!({"ok": false, "error": format!("{id} is no longer in your context")}).to_string(),
-                                        |expanded| expanded.to_string()))
+                let call_blocked = blocked_calls.contains(&call.id) || crate::jobs::blocks_tool_call(&call);
+                let output = if call_blocked {
+                    key_arguments = crate::jobs::redacted_call_arguments();
+                    crate::subagent::feed::push(&run_id, crate::subagent::feed::Item::Call {
+                        name: call.function.name.clone(), arguments: key_arguments.clone() });
+                    crate::jobs::blocked_tool_call_result()
+                } else {
+                    crate::subagent::feed::push(&run_id, crate::subagent::feed::Item::Call {
+                        name: call.function.name.clone(), arguments: call.function.arguments.clone() });
+                    match scoped_call(&call, archive.is_some()) {
+                        Err(e) => json!({"ok": false, "error": e.to_string()}).to_string(),
+                        Ok(scoped) => {
+                            key_arguments = scoped.function.arguments.clone();
+                            audit(tx, json!({"run_id": result.run_id, "event": "tool_started", "call": &scoped}))?;
+                            if cancel.load(Ordering::SeqCst) { return Err("cancelled".into()); }
+                            let name = scoped.function.name.as_str();
+                            if name == "vm_exec" || name.starts_with("shell_") { shell.netbox = true; }
+                            let execution = if matches!(name,"skill_list"|"skill_read") {
+                                crate::skills::execute(&scoped)
+                            } else if name == "result_read" {
+                                // A digest's id puts its originals back in place.
+                                match read_ref(&scoped.function.arguments).filter(|id| folder.is_digest(id)) {
+                                    Some(id) => {
+                                        let expanded = folder.expand(&mut messages, &id);
+                                        journal(&json!({"run_id": result.run_id, "event": "fold_expanded", "turn": turn, "digest": &id}))?;
+                                        Ok(expanded.map_or_else(|| json!({"ok": false, "error": format!("{id} is no longer in your context")}).to_string(),
+                                            |expanded| expanded.to_string()))
+                                    }
+                                    None => evidence.read(&scoped.function.arguments),
                                 }
-                                None => evidence.read(&scoped.function.arguments),
+                            } else if let (true, Some(archive)) = (is_worker_board_tool(name), archive.as_mut()) {
+                                execute_board(&scoped, &mut evidence, archive)
+                            } else if crate::audit::tools::WORKER_TOOLS.contains(&name) {
+                                Ok(crate::audit::tools::execute(&scoped, &crate::vm::netboxes::agent_label(&run_id)))
+                            } else {crate::exec_feed::as_owner(&run_id, || vm::execute(&scoped))};
+                            let raw_output = execution.unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()}).to_string());
+                            if crate::jobs::blocks_tool_output(&raw_output) {
+                                crate::jobs::blocked_tool_output_result()
+                            } else {
+                                // Every VM result is kept by ref, for result_read and board evidence.
+                                reference = finish_call(tx, &mut evidence, &scoped, &raw_output)?;
+                                raw_output
                             }
-                        } else if let (true, Some(archive)) = (is_worker_board_tool(name), archive.as_mut()) {
-                            execute_board(&scoped, &mut evidence, archive)
-                        } else if crate::audit::tools::WORKER_TOOLS.contains(&name) {
-                            Ok(crate::audit::tools::execute(&scoped, &crate::vm::netboxes::agent_label(&run_id)))
-                        } else {crate::exec_feed::as_owner(&run_id, || vm::execute(&scoped))};
-                        let output = execution.unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()}).to_string());
-                        // Every VM result is kept by ref, for result_read and board evidence.
-                        reference = finish_call(tx, &mut evidence, &scoped, &output)?;
-                        output
+                        }
                     }
                 };
                 // Stuck detection (A03), on calls that were dispatched: the
@@ -2344,10 +2475,23 @@ error says so), use subagent_resize, or subagent_cancel.",
                     )),
                 }
                 m.completed.push_back(id);
-                let preview = if verifier.is_some() { "(a board verifier's report: kept on the board)".to_string() } else { bounded_text(&result.result, 512) };
+                let preview = if verifier.is_some() {
+                    "(a board verifier's report: kept on the board)".to_string()
+                } else if crate::jobs::blocks_tool_output(&result.result) {
+                    crate::jobs::blocked_tool_output_result()
+                } else {
+                    bounded_text(&result.result, 512)
+                };
+                let safe_error = result.error.as_ref().map(|e| {
+                    if crate::jobs::blocks_tool_output(e) {
+                        crate::jobs::blocked_tool_output_result()
+                    } else {
+                        bounded_text(e, 256)
+                    }
+                });
                 json!({"event":"worker_finished", "job_id":result.run_id,
                     "status":result.status, "result_preview":preview,
-                    "error":result.error.as_ref().map(|e|bounded_text(e, 256)),
+                    "error":safe_error,
                     "archive":"subagent_events.jsonl"})
             }
         };

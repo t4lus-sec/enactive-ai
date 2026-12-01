@@ -162,9 +162,7 @@ pub fn start_rewrite(client: &'static reqwest::blocking::Client, url: String, bo
     let slot = PlanSlot::new(wait);
     let filler = Arc::clone(&slot);
     let spawned = std::thread::Builder::new().name("know-rewrite".into()).spawn(move || {
-        let result = client
-            .post(&url)
-            .json(&body)
+        let result = crate::model_config::authorize(client.post(&url).json(&body))
             .send()
             .and_then(|response| response.error_for_status())
             .and_then(|response| response.json::<Value>())

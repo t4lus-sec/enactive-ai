@@ -35,7 +35,7 @@ pub const DEFAULT_SESSION: &str = "netbox";
 pub const MAX: usize = 8;
 /// Bumped when an open netbox needs restarting into a newer setup (the
 /// default netbox was 2 before there were several).
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 /// What a lane is called after the netbox it is beside: `netbox-s0ma`.
 const LANE: &str = "-s0ma";
 /// A netbox name's longest.
@@ -84,6 +84,9 @@ pub fn canonical(name: &str) -> String {
 pub fn display(name: &str) -> String {
     if let Some(rest) = name.strip_prefix("w-") {
         return format!("w·{rest}");
+    }
+    if let Some(rest) = name.strip_prefix("audit-") {
+        return format!("audit·{rest}");
     }
     match name.strip_suffix(LANE) {
         Some(base) if !base.is_empty() => format!("{base}·s0ma"),
@@ -164,7 +167,7 @@ pub struct Netbox {
 impl Netbox {
     /// Opened by the operator or s0ma, so counted against `MAX`.
     pub fn counted(&self) -> bool {
-        !self.opened_by.starts_with("worker:") && !self.opened_by.starts_with("job:")
+        !self.opened_by.starts_with("worker:") && !self.opened_by.starts_with("job:") && !self.opened_by.starts_with("audit:")
     }
 
     pub fn is_workers(&self) -> bool {
@@ -261,6 +264,10 @@ pub fn list(run: Run) -> Result<Vec<Netbox>, String> {
 /// `s0ma-worker`. `off` (or `none`) has them work as s0ma, as before.
 pub fn worker_user() -> Option<String> {
     let chosen = std::env::var("S0MA_WORKER_USER").ok().map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+    // Host mode makes no account on the operator's own computer unless asked.
+    if chosen.is_none() && crate::machine::on_host() {
+        return None;
+    }
     match chosen.as_deref() {
         Some("off" | "none") => None,
         Some(user) if user.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') => Some(user.to_string()),
@@ -368,7 +375,7 @@ export CLICOLOR=1
 alias ls='ls --color=auto' grep='grep --color=auto' diff='diff --color=auto' 2>/dev/null
 HISTCONTROL="${HISTCONTROL:+$HISTCONTROL:}ignorespace"
 __s0ma_name=${S0MA_NETBOX:-main}
-__s0ma_green=$'\033[38;2;51;255;51m' __s0ma_red=$'\033[38;2;255;95;95m'
+__s0ma_green=$'\033[38;2;51;255;51m' __s0ma_red=$'\033[38;2;255;95;95m' __s0ma_teal=$'\033[1;38;2;64;224;208m'
 __s0ma_user=$(id -un 2>/dev/null || echo "$USER")
 __s0ma_last='\[\033[0;90m\]$\[\033[0m\] \[\033[38;2;95;175;255m\]'
 __s0ma_meta=
@@ -447,7 +454,9 @@ __s0ma_run() {
   cmd=$(cat "$f.cmd")
   why=$(cat "$f.why" 2>/dev/null)
   who=$(cat "$f.who" 2>/dev/null)
-  [ -n "$why" ] && printf '\033[0;3;90m# \033[0m%s%s\033[0;3;90m: %s\033[0m\n' "$__s0ma_green" "${who:-s0ma}" "$why"
+  # An audit's check: its reason in the harness's teal, not s0ma's green.
+  local hue=$__s0ma_green; case "$who" in audit*) hue=$__s0ma_teal ;; esac
+  [ -n "$why" ] && printf '\033[0;3;90m# \033[0m%s%s\033[0;3;90m: %s\033[0m\n' "$hue" "${who:-s0ma}" "$why"
   pr="$( (exit $s); printf '%s' "${__s0ma_last@P}" )"
   pd=${pr//$'\001'/}; pd=${pd//$'\002'/}
   __s0ma_pending=$id
@@ -476,6 +485,11 @@ __s0ma_run() {
   fi
   __s0ma_pending=
   __s0ma_done "$id" "$code $(( (${EPOCHREALTIME/./} - start) / 1000 ))"
+  # An audit's check: the verdict the harness drew from it, under it.
+  case "$who" in audit*)
+    local w=0; while [ ! -f "$f.verdict" ] && [ $w -lt 40 ]; do sleep 0.2; w=$((w + 1)); done
+    [ -f "$f.verdict" ] && { printf '%s# %s\033[0m\n' "$__s0ma_teal" "$(cat "$f.verdict")"; rm -f "$f.verdict"; } ;;
+  esac
   return $code
 }
 "#;
@@ -552,7 +566,7 @@ pub fn open_script(spec: &Spec) -> String {
         "command -v tmux >/dev/null 2>&1 || {{ echo 'tmux is not installed on the machine' >&2; exit 127; }}; \
          {install}\
          if ! tmux has-session -t {session} 2>/dev/null; then \
-             [ -d /workspace ] && d=/workspace || d=\"$HOME\"; \
+             d=\"${{S0MA_WORKDIR:-}}\"; [ -n \"$d\" ] && [ -d \"$d\" ] || {{ [ -d /workspace ] && d=/workspace || d=\"$HOME\"; }}; \
              tmux new-session -d -s {session} -c \"$d\" -x 120 -y 40 {shell} && {{ {options}}} && echo created; \
          elif [ \"$(tmux show-options -v -t {session} @s0ma_netbox 2>/dev/null)\" != {VERSION} ]; then \
              case \"$(tmux display-message -p -t {pane} '#{{pane_current_command}}')\" in \
@@ -623,7 +637,7 @@ fn busy_reason(netbox: &Netbox) -> Option<String> {
 /// past `MAX` of the operator's and s0ma's.
 pub fn open(run: Run, spec: &Spec) -> Result<bool, String> {
     valid_name(&spec.name)?;
-    let counted = !spec.by.starts_with("worker:") && !spec.by.starts_with("job:");
+    let counted = !spec.by.starts_with("worker:") && !spec.by.starts_with("job:") && !spec.by.starts_with("audit:");
     if spec.name != DEFAULT && counted {
         let open = list(run)?;
         let exists = open.iter().any(|netbox| netbox.name == spec.name && netbox.open);

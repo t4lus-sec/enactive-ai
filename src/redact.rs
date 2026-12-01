@@ -313,9 +313,9 @@ fn request(book: &Book, memory: &Hippocampus, event_id: u64, reason: &str, remov
             open.request
         ));
     }
-    if let Some(name) = crate::jobs::covering_event(memory.last_event_id(), event_id) {
+    if let Some(label) = crate::jobs::covering_event_display(memory.last_event_id(), event_id) {
         return Err(format!(
-            "event {event_id} is inside job \"{name}\", so its content goes when that job closes and there is \
+            "event {event_id} is inside {label}, so its content goes when that job closes and there is \
              nothing to ask for here"
         ));
     }
@@ -564,7 +564,7 @@ pub fn approve(memory: &Hippocampus, book: &Book, n: u64) -> Result<(Request, cr
     );
     impact.notes.extend(forgotten.failures.into_iter().map(|failure| format!("clearing {failure}")));
     if let Err(error) = restamped {
-        impact.notes.push(format!("stamping what cites the event again: {error}"));
+        impact.notes.push(format!("stamping the event's citations again: {error}"));
     }
     if let Err(error) = pin {
         impact.notes.push(error);
@@ -698,7 +698,7 @@ in the memory tab (Alt+M), which /redact opens at its redactions.
 
 /redact                 the memory tab, at the redactions
 /redact view [n]        the same, at request n
-/redact list [all]      one line each; default is what is waiting
+/redact list [all]      one line each; the waiting ones by default
 /redact help            this text (also -h, --help, ?)
 
 There: a shows everywhere the text is kept, a again approves · e edit · d decline.
@@ -706,8 +706,8 @@ Anywhere in the tab, ⏎ puts a cursor in the text; Shift+arrows mark, ⏎ keeps
 marked text, and a / a strikes it from every store at once.
 
 Approving rewrites that one event, keeping its number, its time and who said
-it, and strikes what it took out from everywhere else s0ma keeps it: the other
-events and what is derived from them, the checkpoints, threads, the world model
+it, and strikes the removed text from everywhere else s0ma keeps it: the other
+events and everything derived from them, the checkpoints, threads, the world model
 and its history, episodes, the board, open loops, the typed history, the worker
 journal and skills. The weakness log is hash-chained and cannot be rewritten:
 the review says when it holds the text.";

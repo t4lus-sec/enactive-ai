@@ -485,8 +485,29 @@ where
         let mut tool_calls = response.tool_calls.clone();
         let truncated = crate::types::repair_tool_call_arguments(&mut tool_calls);
 
+        // Check every call against paused/closed jobs and their projects BEFORE
+        // recording the batch in `messages`, sanitizing blocked arguments so
+        // blocked names never persist in live conversation history.
+        let blocked_calls: std::collections::HashSet<String> = tool_calls
+            .iter()
+            .filter(|call| crate::jobs::blocks_tool_call(call))
+            .map(|call| call.id.clone())
+            .collect();
+        let recorded_calls: Vec<crate::types::ToolCall> = tool_calls
+            .iter()
+            .map(|call| {
+                if blocked_calls.contains(&call.id) {
+                    let mut redacted = call.clone();
+                    redacted.function.arguments = crate::jobs::redacted_call_arguments();
+                    redacted
+                } else {
+                    call.clone()
+                }
+            })
+            .collect();
+
         messages.push(
-            Message::assistant_with_tools(response.content, tool_calls.clone())
+            Message::assistant_with_tools(response.content, recorded_calls)
                 .with_reasoning(response.reasoning_content),
         );
         // A goal's continuation turn that calls no tools makes no progress.
@@ -546,6 +567,23 @@ where
                 continue;
             }
 
+            if blocked_calls.contains(&call.id) || crate::jobs::blocks_tool_call(&call) {
+                let blocked_result = crate::jobs::blocked_tool_call_result();
+                let duration = tool_started.elapsed();
+                on_event(AgentEvent::Status(format!(
+                    "[tool] blocked by harness: {} (paused/closed job guard)",
+                    call.function.name,
+                )))?;
+                let mut tool_message = Message::tool(call.id, blocked_result);
+                tool_message.content.push_str(&crate::observation_mask::trailer(
+                    &crate::clock::now(),
+                    Some(duration),
+                    None,
+                ));
+                messages.push(tool_message);
+                continue;
+            }
+
             if truncated.contains(&call.id) {
                 let error = format!(
                     "Your call to {} was cut off partway through — the arguments stopped \
@@ -567,6 +605,7 @@ where
 
             let tool_name = call.function.name.clone();
             let tool_arguments = call.function.arguments.clone();
+            let obs_before = desktop_observations.len();
 
             on_event(AgentEvent::Status(format!(
                 "[tool] running: {tool_name}, arguments: {tool_arguments}"
@@ -776,14 +815,21 @@ where
                 }
                 Ok(result) => result,
                 Err(error) => {
-                    on_event(AgentEvent::Status(format!(
-                        "[tool] failed: {tool_name}: {error}"
-                    )))?;
+                    let err_text = error.to_string();
+                    if crate::jobs::blocks_tool_output(&err_text) {
+                        on_event(AgentEvent::Status(format!(
+                            "[tool] failed: {tool_name} (error redacted by harness)"
+                        )))?;
+                    } else {
+                        on_event(AgentEvent::Status(format!(
+                            "[tool] failed: {tool_name}: {err_text}"
+                        )))?;
+                    }
 
                     json!({
                         "ok": false,
                         "tool": tool_name,
-                        "error": error.to_string(),
+                        "error": err_text,
                         "instruction": "Correct the tool arguments and retry if the operation is still needed."
                     })
                     .to_string()
@@ -791,10 +837,31 @@ where
             };
             let duration = tool_started.elapsed();
 
+            // Block any tool output (or accompanying desktop observation) that
+            // references a paused or closed job name or its project, BEFORE it
+            // is archived, previewed or placed into working context.
+            let obs_blocked = desktop_observations[obs_before..]
+                .iter()
+                .any(|obs| crate::jobs::blocks_tool_output(&obs.content));
+            let result = if obs_blocked || crate::jobs::blocks_tool_output(&result) {
+                desktop_observations.truncate(obs_before);
+                on_event(AgentEvent::Status(format!(
+                    "[tool] output blocked by harness: {tool_name} (paused/closed job guard)"
+                )))?;
+                crate::jobs::blocked_tool_output_result()
+            } else {
+                result
+            };
+
             on_event(AgentEvent::Status(format!(
                 "[tool] finished: {tool_name} ({:.1}s)",
                 duration.as_secs_f64()
             )))?;
+            // The operator sent its command to the background: the call
+            // returned, the command goes on. Said under the call's line.
+            if let Some(said) = crate::vm::take_background_notice() {
+                crate::terminal::say_status(&said);
+            }
             let mut model_result = result.clone();
             let mut archived = None;
             if tool_name.starts_with("subagent_") {

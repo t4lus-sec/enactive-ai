@@ -719,9 +719,16 @@ pub fn execute(boards: &BoardStore, call: &ToolCall, share: &str, run: Run) -> R
         Err(error) => return Ok(rejected(format!("bad arguments: {error}"))),
     };
     let text = |key: &str| arguments.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
-    let Some(board) = boards.board(&text("name"))? else {
-        return Ok(rejected(format!("no board named '{}' (see board_list)", text("name"))));
+    let name = text("name");
+    if crate::projects::is_board_name_blocked(&name) {
+        return Ok(rejected(crate::projects::BLOCKED_PROJECT_ERROR));
+    }
+    let Some(board) = boards.board(&name)? else {
+        return Ok(rejected(format!("no board named '{name}' (see board_list)")));
     };
+    if crate::projects::is_board_blocked(&board.id) {
+        return Ok(rejected(crate::projects::BLOCKED_PROJECT_ERROR));
+    }
     let mut flow = flows.get_or_new(&board)?;
     match call.function.name.as_str() {
         "board_report" => {
@@ -1243,7 +1250,8 @@ pub fn unannotate(boards: &BoardStore, which: &str, id: &str) -> Result<std::res
 /// the operator's next message.
 pub fn take_note() -> Option<String> {
     let (_, flows) = stores()?;
-    let events = flows.take_events(false).ok()?;
+    let mut events = flows.take_events(false).ok()?;
+    events.retain(|event| !crate::jobs::blocks_text(event));
     (!events.is_empty()).then(|| format!("\n\n[BOARDS]\n{}", events.iter().map(|event| format!("- {event}")).collect::<Vec<_>>().join("\n")))
 }
 
@@ -1253,7 +1261,8 @@ pub fn take_turn() -> Option<String> {
     if !flows.has_events(true).ok()? {
         return None;
     }
-    let events = flows.take_events(true).ok()?;
+    let mut events = flows.take_events(true).ok()?;
+    events.retain(|event| !crate::jobs::blocks_text(event));
     (!events.is_empty()).then(|| {
         format!(
             "[BOARDS — FROM THE OPERATOR'S PROJECTS TAB, RENDERED BY THE HARNESS]\n{}",
@@ -1301,6 +1310,7 @@ pub fn verifiers_wanted() -> Vec<(String, String)> {
     let Some((boards, flows)) = stores() else { return Vec::new() };
     let Ok(all) = flows.all() else { return Vec::new() };
     all.into_iter()
+        .filter(|flow| !crate::projects::is_board_blocked(&flow.board_id))
         .filter(|flow| flow.stage() == Stage::Verification && flow.verifier_state.as_deref() == Some("wanted"))
         .filter(|flow| {
             flow.verifier_tried_at

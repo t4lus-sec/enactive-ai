@@ -958,7 +958,7 @@ fn cascade_and_rebuild(
         crate::memory::layers::enforce_budgets_within(layers, summarizer, sources, schedule.gist_budget, schedule.shape_budget)?;
     if !report.citations_removed.is_empty() {
         let ids = report.citations_removed.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ");
-        on_status(format!("[fold] took {ids} out of merged memory: not cited by what was merged, or not a tool result in its range"));
+        on_status(format!("[fold] took {ids} out of merged memory: not cited by the merged text, or not a tool result in its range"));
         outcome.uncited += report.citations_removed.len();
     }
     for unread in &report.unread {
@@ -1601,21 +1601,65 @@ pub fn hand_off_unsettled(layers: &MemoryLayers, memory: &Hippocampus, through: 
         return Ok(report);
     }
 
-    let path = crate::world_model::path_for(memory);
-    if !crate::world_model::model_exists(&path, UNSETTLED_MODEL)? {
-        crate::world_model::define(
-            &path,
-            UNSETTLED_MODEL,
-            "Unsettled from working memory",
-            "Open questions, untested conclusions and unchecked reports that folding carried out \
-             of working memory before anything settled them. Each is unresolved until evidence \
-             settles it; none of them is established. Retired records were closed in working \
-             memory; their statement says how.",
-            0,
-        )?;
-    }
+    let base_path = crate::world_model::path_for(memory);
+    let latest = memory.last_event_id();
+    let open_ranges = crate::jobs::open_job_ranges(latest);
+    let all_ranges = crate::jobs::all_job_ranges(latest);
+    let mut open_sidecar: Option<std::path::PathBuf> = None;
+    let mut ensured_base = false;
+    let mut ensured_sidecar = false;
+
+    let ensure_unsettled_model = |path: &std::path::Path, already: &mut bool| -> Result<()> {
+        if *already {
+            return Ok(());
+        }
+        if !crate::world_model::model_exists(path, UNSETTLED_MODEL)? {
+            crate::world_model::define(
+                path,
+                UNSETTLED_MODEL,
+                "Unsettled from working memory",
+                "Open questions, untested conclusions and unchecked reports that folding carried out \
+                 of working memory before anything settled them. Each is unresolved until evidence \
+                 settles it; none of them is established. Retired records were closed in working \
+                 memory; their statement says how.",
+                0,
+            )?;
+        }
+        *already = true;
+        Ok(())
+    };
+
+    let mut resolve_target = |item: &OpenItem| -> Result<Option<(std::path::PathBuf, bool)>> {
+        let is_open_job = open_ranges.as_ref().is_some_and(|(name, ranges)| {
+            item.job.as_deref() == Some(name.as_str())
+                || crate::jobs::overlaps_ranges(item.from_event_id, item.through_event_id, ranges)
+        });
+        if is_open_job {
+            if open_sidecar.is_none() {
+                open_sidecar = crate::jobs::ensure_open_job_sidecar()
+                    .map_err(std::io::Error::other)?
+                    .map(|(_, path)| path);
+            }
+            if let Some(ref sidecar) = open_sidecar {
+                ensure_unsettled_model(sidecar, &mut ensured_sidecar)?;
+                return Ok(Some((sidecar.clone(), true)));
+            }
+            return Ok(None);
+        }
+        if item.job.is_some()
+            || crate::jobs::overlaps_ranges(item.from_event_id, item.through_event_id, &all_ranges)
+        {
+            // Never route a non-open job's item into shared base world_model.sqlite3.
+            return Ok(None);
+        }
+        ensure_unsettled_model(&base_path, &mut ensured_base)?;
+        Ok(Some((base_path.clone(), false)))
+    };
 
     for item in unsettled {
+        let Some((path, is_sidecar)) = resolve_target(&item)? else {
+            continue;
+        };
         let record_id = format!("{UNSETTLED_MODEL}:U{}", item.id);
         if crate::world_model::record_exists(&path, &record_id)? {
             layers.mark_handed_off(item.id, &record_id)?;
@@ -1629,6 +1673,9 @@ pub fn hand_off_unsettled(layers: &MemoryLayers, memory: &Hippocampus, through: 
         };
         match write_unsettled_record(&path, memory, &record_id, &item, &entry, 0) {
             Ok(()) => {
+                if is_sidecar {
+                    crate::jobs::restrict_sidecar_permissions(&path);
+                }
                 layers.mark_handed_off(item.id, &record_id)?;
                 report.written += 1;
             }
@@ -1637,6 +1684,9 @@ pub fn hand_off_unsettled(layers: &MemoryLayers, memory: &Hippocampus, through: 
     }
 
     for item in closed {
+        let Some((path, is_sidecar)) = resolve_target(&item)? else {
+            continue;
+        };
         let record_id = format!("{UNSETTLED_MODEL}:U{}", item.id);
         let existing = crate::world_model::record_state(&path, &record_id)?;
         match (&existing, item.state) {
@@ -1666,6 +1716,9 @@ pub fn hand_off_unsettled(layers: &MemoryLayers, memory: &Hippocampus, through: 
         let expected = existing.map_or(0, |(revision, _)| revision);
         match write_unsettled_record(&path, memory, &record_id, &item, &entry, expected) {
             Ok(()) => {
+                if is_sidecar {
+                    crate::jobs::restrict_sidecar_permissions(&path);
+                }
                 layers.mark_handed_off(item.id, &record_id)?;
                 report.retired += 1;
             }

@@ -197,7 +197,7 @@ fn collect_evidence(
     let latest = source.latest_event_id();
     let held: Vec<String> = event_ids
         .iter()
-        .filter_map(|id| crate::jobs::covering_event(latest, *id).map(|job| format!("{id} (job {job})")))
+        .filter_map(|id| crate::jobs::covering_event_display(latest, *id).map(|label| format!("{id} ({label})")))
         .collect();
     if !held.is_empty() {
         return Ok(Err(format!(

@@ -16,7 +16,7 @@ use std::{
     io::Write,
     path::PathBuf,
     process::Command,
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -766,10 +766,116 @@ fn netbox_result(typed: &crate::vm::netbox_run::Typed, done: &crate::vm::netbox_
     value
 }
 
+/// The agent's command its turn is waiting on, in a shell: the one the
+/// operator can send to the background (`send_to_background`).
+struct Foreground {
+    typed: crate::vm::netbox_run::Typed,
+    command: String,
+    /// Asked for already: once is enough.
+    released: bool,
+}
+
+static FOREGROUND: Mutex<Option<Foreground>> = Mutex::new(None);
+
+fn foreground() -> std::sync::MutexGuard<'static, Option<Foreground>> {
+    FOREGROUND.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// While this lives, its command is the one in the foreground.
+struct InForeground(String);
+
+impl InForeground {
+    fn new(typed: &crate::vm::netbox_run::Typed, command: &str) -> Self {
+        *foreground() = Some(Foreground { typed: typed.clone(), command: command.to_string(), released: false });
+        InForeground(typed.id.clone())
+    }
+}
+
+impl Drop for InForeground {
+    fn drop(&mut self) {
+        let mut current = foreground();
+        if current.as_ref().is_some_and(|running| running.typed.id == self.0) {
+            *current = None;
+        }
+    }
+}
+
+/// How long a command sent to the background is followed: its call's own
+/// time limit no longer applies.
+const BACKGROUND_SECS: u64 = 12 * 3600;
+
+/// The shell the agent's turn is waiting on a command in, if it is.
+pub fn foreground_shell() -> Option<String> {
+    foreground().as_ref().filter(|running| !running.released).map(|running| running.typed.netbox.clone())
+}
+
+/// The operator sends the command the agent's turn is waiting on to the
+/// background (Ctrl+B, `/bg`): the call returns now, saying so, and the
+/// agent is free for him; the command goes on in its shell, where he sees
+/// it, and its result reaches the agent as an event when it ends. Nothing
+/// waits here: the shell is asked from a thread of its own. `Ok`: the
+/// command and its shell, for the operator; `Err`: why there was nothing to
+/// send.
+pub fn send_to_background() -> Result<String, String> {
+    let typed = {
+        let mut current = foreground();
+        let running = current.as_mut().ok_or("no command of s0ma's is running in a shell")?;
+        if running.released {
+            return Err("already going to the background".into());
+        }
+        running.released = true;
+        (running.typed.clone(), sent_label(&running.command, &running.typed.netbox))
+    };
+    let (typed, said) = typed;
+    let asked = thread::Builder::new().name("netbox-release".into()).spawn(move || {
+        // Ended by itself in the meantime: its result is on its way as usual.
+        if let Err(error) = crate::vm::netbox_run::release(&typed, &mut crate::vm::netboxes::machine) {
+            if let Some(running) = foreground().as_mut().filter(|running| running.typed.id == typed.id) {
+                running.released = false;
+            }
+            crate::terminal::warn_status(&format!("[bg] not sent to the background: {error}"));
+        }
+    });
+    match asked {
+        Ok(_) => Ok(said),
+        Err(error) => {
+            if let Some(running) = foreground().as_mut() {
+                running.released = false;
+            }
+            Err(format!("not sent to the background: {error}"))
+        }
+    }
+}
+
+/// A command and its shell, as the operator is told of them.
+fn sent_label(command: &str, netbox: &str) -> String {
+    format!("`{}` in {}", crate::mistakes::one_line(command, 40), crate::vm::netboxes::display(netbox))
+}
+
+/// `/bg`, acting at once (`send_to_background`); `None` when `input` is not
+/// it.
+pub fn handle_background_command(input: &str) -> Option<Result<String, String>> {
+    (input.trim() == "/bg").then(send_to_background)
+}
+
+/// A command just sent to the background, to be said on the page once its
+/// call's own line is closed (a notice in the middle of a call ends the
+/// call's line early, with the wrong time).
+static SENT: Mutex<Option<String>> = Mutex::new(None);
+
+/// The line for the page about the call that just returned, when the
+/// operator sent its command to the background: taken once, by the agent's
+/// loop, after the call's own status.
+pub fn take_background_notice() -> Option<String> {
+    let said = SENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()?;
+    Some(format!("[bg] {said} goes on in the background"))
+}
+
 /// Wait for a command typed into a netbox and give its result: at once when
 /// it ends; early when it waits for input or for the operator's Enter (the agent's: the
 /// rest comes as an event; a subagent's is stopped instead, it cannot be
-/// answered); stopped by a timeout or /kill.
+/// answered), or when the operator sends it to the background; stopped by a
+/// timeout or /kill.
 fn in_netbox_finish(
     command: &str,
     command_id: &str,
@@ -779,7 +885,10 @@ fn in_netbox_finish(
 ) -> Result<String, Box<dyn Error>> {
     use crate::vm::netbox_run::Waited;
     let audit = Audit { command_id, command, timeout_secs: typed.timeout_secs, netbox: Some(&typed.netbox), account };
+    // The agent's own is the one the operator can send to the background.
+    let in_foreground = (!worker).then(|| InForeground::new(&typed, command));
     let waited = crate::vm::netbox_run::wait(&typed, &mut crate::vm::netboxes::machine, true, crate::vm::netbox_run::CONFIRM_SECS);
+    drop(in_foreground);
     let waited = match waited {
         Err(error) if crate::kill::requested() => {
             let _cleanup = crate::kill::suspend();
@@ -841,6 +950,24 @@ fn in_netbox_finish(
             follow_later(command.to_string(), command_id.to_string(), typed, account.map(str::to_string));
             Ok(value.to_string())
         }
+        Waited::Released { so_far, started } => {
+            audit.record("released", None, None, None)?;
+            *SENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sent_label(command, &typed.netbox));
+            let place = crate::vm::netboxes::display(&typed.netbox);
+            let state = if started {
+                format!("It has not finished and was not stopped: it is still running in {place}, with no time limit now.")
+            } else {
+                format!("It has not run yet: it still waits at his prompt in {place} for his Enter.")
+            };
+            let value = json!({"ok": true, "status": "moved_to_background", "shell": typed.netbox, "command_id": command_id, "output_so_far": so_far,
+                "note": format!("The operator sent this command to the background so that you are free for him. {state} Its result comes \
+                    as an event when it ends: don't wait for it here, and don't run it again. shell_read (shell={}) shows how far it is; \
+                    {place} is busy until it ends, so your other commands go to another shell meanwhile.", typed.netbox)});
+            // Followed past its call's time limit: he chose to let it run.
+            let typed = crate::vm::netbox_run::Typed { timeout_secs: BACKGROUND_SECS, ..typed };
+            follow_later(command.to_string(), command_id.to_string(), typed, account.map(str::to_string));
+            Ok(value.to_string())
+        }
         Waited::StillWaiting => {
             let value = json!({"ok": true, "status": "still_waiting", "shell": typed.netbox, "command_id": command_id,
                 "note": format!("The operator has not answered in {} minutes: your command still waits at his prompt in {} for his Enter. \
@@ -860,6 +987,8 @@ fn follow_later(command: String, command_id: String, typed: crate::vm::netbox_ru
         let mut failures = 0;
         let waited = loop {
             match crate::vm::netbox_run::wait(&typed, &mut crate::vm::netboxes::machine, false, 12 * 3600) {
+                // Already followed: a second request to release it changes nothing.
+                Ok(Waited::Released { .. }) => continue,
                 Ok(Waited::TimedOut) => break crate::vm::netbox_run::interrupt(&typed, &mut crate::vm::netboxes::machine).map(|waited| (waited, true)),
                 Ok(waited) => break Ok((waited, false)),
                 Err(_) if failures < 20 => {
@@ -1725,6 +1854,39 @@ mod tests {
         let busy = sh(&format!("tmux display-message -p -t {pane} '#{{pane_current_command}} #{{@s0ma_netbox}}'; tmux kill-server"));
         assert_eq!(String::from_utf8_lossy(&busy.stdout).trim(), "sleep 1");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_the_command_the_turn_waits_on_goes_to_the_background() {
+        use super::{InForeground, foreground_shell, handle_background_command, send_to_background};
+        let nothing = Err("no command of s0ma's is running in a shell".to_string());
+        assert_eq!(send_to_background(), nothing);
+        assert_eq!(handle_background_command("/bg "), Some(nothing.clone()));
+        assert_eq!(handle_background_command("/bgx"), None);
+
+        let typed = crate::vm::netbox_run::Typed {
+            id: "0ff1ce00".into(),
+            netbox: "build".into(),
+            user: None,
+            confirm: false,
+            moved: None,
+            timeout_secs: 60,
+        };
+        let waiting = InForeground::new(&typed, "make all \\\n  -j8 && ./run-the-whole-test-suite --slow --verbose");
+        assert_eq!(foreground_shell().as_deref(), Some("build"));
+        // Asked once: said to the operator by its command and its shell.
+        assert_eq!(send_to_background(), Ok("`make all \\ -j8 && ./run-the-whole-test-…` in build".to_string()));
+        assert_eq!(foreground_shell(), None, "not offered again");
+        assert_eq!(send_to_background(), Err("already going to the background".to_string()));
+        // The call returned: nothing is in the foreground.
+        drop(waiting);
+        assert_eq!(send_to_background(), nothing);
+        // Another command's end leaves a later one's in place.
+        let later = InForeground::new(&crate::vm::netbox_run::Typed { id: "0ff1ce01".into(), ..typed.clone() }, "sleep 9");
+        drop(InForeground(typed.id.clone()));
+        assert_eq!(foreground_shell().as_deref(), Some("build"));
+        drop(later);
+        assert_eq!(foreground_shell(), None);
     }
 
     /// The one way a background start could mislead is by reading as a command

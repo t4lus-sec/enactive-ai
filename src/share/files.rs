@@ -529,7 +529,38 @@ pub fn record(change: Change) {
 /// was last told. An edit the agent is shown in full counts as read.
 pub fn take_note() -> Option<String> {
     let dir = crate::share::share_dir();
-    let changes = ledger(|ledger| std::mem::take(&mut ledger.changes));
+    let changes: Vec<Change> = ledger(|ledger| std::mem::take(&mut ledger.changes))
+        .into_iter()
+        .filter(|change| match change {
+            Change::Edited { path, before, after, .. } => {
+                !crate::projects::is_blocked_share_path(path)
+                    && !crate::jobs::blocks_text(path)
+                    && before.as_deref().is_none_or(|t| !crate::jobs::blocks_text(t))
+                    && after.as_deref().is_none_or(|t| !crate::jobs::blocks_text(t))
+            }
+            Change::Created { path, after, .. } => {
+                !crate::projects::is_blocked_share_path(path)
+                    && !crate::jobs::blocks_text(path)
+                    && after.as_deref().is_none_or(|t| !crate::jobs::blocks_text(t))
+            }
+            Change::Added { line } => !crate::jobs::blocks_text(line),
+            Change::Removed { path } => {
+                !crate::projects::is_blocked_share_path(path) && !crate::jobs::blocks_text(path)
+            }
+            Change::Moved { from, to } => {
+                !crate::projects::is_blocked_share_path(from)
+                    && !crate::projects::is_blocked_share_path(to)
+                    && !crate::jobs::blocks_text(from)
+                    && !crate::jobs::blocks_text(to)
+            }
+            Change::KeptBeside { path, kept_as } => {
+                !crate::projects::is_blocked_share_path(path)
+                    && !crate::projects::is_blocked_share_path(kept_as)
+                    && !crate::jobs::blocks_text(path)
+                    && !crate::jobs::blocks_text(kept_as)
+            }
+        })
+        .collect();
     if changes.is_empty() {
         return None;
     }
@@ -764,7 +795,7 @@ fn list_tool(dir: &str, run: Run) -> Result<Value, String> {
     let entries = list(dir, run)?;
     let files: Vec<Value> = entries
         .iter()
-        .filter(|entry| !entry.dir)
+        .filter(|entry| !entry.dir && !crate::projects::is_blocked_share_path(&entry.path))
         .map(|entry| {
             let mut file = json!({"path": shown(dir, &entry.path), "size": human_size(entry.bytes), "modified": when(entry.modified)});
             match seen(&entry.path) {
@@ -789,6 +820,9 @@ fn read_text(dir: &str, relative: &str, run: Run) -> Result<(String, String), St
 
 fn read_tool(dir: &str, args: ReadArgs, run: Run) -> Result<Value, String> {
     let relative = relative(dir, &args.path)?;
+    if crate::projects::is_blocked_share_path(&relative) {
+        return Err(crate::projects::BLOCKED_PROJECT_ERROR.into());
+    }
     if args.lines == Some(0) {
         return Err("lines must be 1 or more".into());
     }
@@ -841,6 +875,9 @@ fn read_tool(dir: &str, args: ReadArgs, run: Run) -> Result<Value, String> {
 
 fn write_tool(dir: &str, args: WriteArgs, run: Run) -> Result<Value, String> {
     let relative = relative(dir, &args.path)?;
+    if crate::projects::is_blocked_share_path(&relative) {
+        return Err(crate::projects::BLOCKED_PROJECT_ERROR.into());
+    }
     let name = shown(dir, &relative);
     let mut before = seen(&relative);
     let expect = before.as_ref().map_or(Expect::New, |seen| Expect::Stamp(seen.stamp.clone()));
@@ -891,6 +928,9 @@ fn write_tool(dir: &str, args: WriteArgs, run: Run) -> Result<Value, String> {
 
 fn edit_tool(dir: &str, args: EditArgs, run: Run) -> Result<Value, String> {
     let relative = relative(dir, &args.path)?;
+    if crate::projects::is_blocked_share_path(&relative) {
+        return Err(crate::projects::BLOCKED_PROJECT_ERROR.into());
+    }
     let name = shown(dir, &relative);
     if args.old_text.is_empty() {
         return Err("old_text is empty; to write a whole file, shared_write".into());

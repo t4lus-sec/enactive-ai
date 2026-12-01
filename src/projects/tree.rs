@@ -284,6 +284,9 @@ pub fn create_folder(parent: &str, name: &str) -> Result<String, String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::fs::write(dir.join(PAGE), format!("# {name}\n")).map_err(|e| e.to_string())?;
     let _ = folder_log(&dir);
+    if parent.trim().is_empty() {
+        crate::jobs::auto_link_project(&name);
+    }
     rel(&dir).ok_or_else(|| "outside the projects folder".to_string())
 }
 
@@ -313,7 +316,11 @@ pub fn rename(rel_path: &str, new_name: &str) -> Result<String, String> {
     if to.exists() {
         return Err(format!("{name} is there already"));
     }
+    let was_top_project = !rel_path.contains('/') && from.is_dir();
     std::fs::rename(&from, &to).map_err(|e| e.to_string())?;
+    if was_top_project {
+        crate::jobs::rename_project(rel_path, &name);
+    }
     carry_archived(&from, &to);
     super::scan();
     rel(&to).ok_or_else(|| "outside the projects folder".to_string())

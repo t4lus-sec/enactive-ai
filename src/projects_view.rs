@@ -70,7 +70,7 @@ pub(super) fn previous(view: &View) -> View {
 
 /// A note or a reason is being typed here: Tab is not a subtab switch then.
 pub(super) fn typing_now(tab: &Open) -> bool {
-    tab.projects.input.is_some()
+    tab.projects.input.is_some() || (section(tab) == Section::Audit && super::audit_view::holds_keys(tab))
 }
 
 static LAST: Mutex<Option<View>> = Mutex::new(None);
@@ -232,6 +232,8 @@ pub(super) enum Section {
     Notes,
     Checks,
     Verification,
+    /// The project's audits, the audit tab embedded (only when it has one).
+    Audit,
 }
 
 impl Section {
@@ -243,22 +245,58 @@ impl Section {
             Section::Notes => "notes",
             Section::Checks => "checks",
             Section::Verification => "verification",
+            Section::Audit => "audit",
         }
     }
 }
 
-fn sections(view: &View) -> &'static [Section] {
+fn all_sections(view: &View) -> &'static [Section] {
     match view {
-        View::Board => &[Section::Board, Section::Files, Section::Notes, Section::Reports],
-        View::Review => &[Section::Reports, Section::Files, Section::Notes, Section::Board],
-        View::Verification => &[Section::Checks, Section::Verification, Section::Reports, Section::Files, Section::Notes, Section::Board],
-        _ => &[Section::Reports, Section::Verification, Section::Notes, Section::Files, Section::Board],
+        View::Board => &[Section::Board, Section::Audit, Section::Files, Section::Notes, Section::Reports],
+        View::Review => &[Section::Reports, Section::Audit, Section::Files, Section::Notes, Section::Board],
+        View::Verification => &[Section::Checks, Section::Verification, Section::Audit, Section::Reports, Section::Files, Section::Notes, Section::Board],
+        _ => &[Section::Reports, Section::Verification, Section::Audit, Section::Notes, Section::Files, Section::Board],
     }
+}
+
+/// The sections of the subtab up, for the board shown: the audit section
+/// only for a project with an audit (one without looks as it always did).
+fn sections(tab: &Open) -> Vec<Section> {
+    let audits = current_board(tab).is_some_and(|board| has_audits(&board));
+    all_sections(&tab.view).iter().copied().filter(|s| *s != Section::Audit || audits).collect()
+}
+
+/// The board the subtab shows: the open board's, or the one selected.
+pub(super) fn current_board(tab: &Open) -> Option<String> {
+    if tab.view == View::Board {
+        return tab.board_read.as_ref()?.snapshot.as_ref().ok()?.as_ref().map(|snapshot| snapshot.board.name.clone());
+    }
+    let items = tab.projects.read.as_ref()?.items.as_ref().ok()?;
+    let id = tab.projects.selected.as_deref();
+    items.iter().find(|item| Some(item.board.id.as_str()) == id).or(items.first()).map(|item| item.board.name.clone())
+}
+
+/// Whether a project has audits, asked at most every two seconds per board.
+fn has_audits(board: &str) -> bool {
+    thread_local! {
+        static SEEN: std::cell::RefCell<std::collections::HashMap<String, (bool, Instant)>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        if let Some((has, at)) = seen.get(board)
+            && at.elapsed() < Duration::from_secs(2)
+        {
+            return *has;
+        }
+        let has = !crate::audit_ops::for_board(board).is_empty();
+        seen.insert(board.to_string(), (has, Instant::now()));
+        has
+    })
 }
 
 /// The section up in `tab`.
 pub(super) fn section(tab: &Open) -> Section {
-    let sections = sections(&tab.view);
+    let sections = sections(tab);
     sections[tab.projects.section.min(sections.len() - 1)]
 }
 
@@ -273,7 +311,7 @@ fn section_step(tab: &mut Open, key: &KeyEvent) -> bool {
         KeyCode::Right if shift || plain => true,
         _ => return false,
     };
-    let count = sections(&tab.view).len();
+    let count = sections(tab).len();
     let at = tab.projects.section.min(count - 1);
     tab.projects.section = if forward { (at + 1) % count } else { (at + count - 1) % count };
     tab.projects.scroll = 0;
@@ -578,7 +616,7 @@ fn section_lines(item: &Item, section: Section, pick: Option<usize>, width: usiz
         Section::Reports => reports_lines(item, width),
         // Drawn by the share tab's browser (`with_files`) and the board's
         // tab (`embedded_board`), not here.
-        Section::Files | Section::Board => Vec::new(),
+        Section::Files | Section::Board | Section::Audit => Vec::new(),
         Section::Notes => notes_lines(item, pick, width),
         Section::Checks => checks_lines(item, width),
         Section::Verification => match &item.flow.verification {
@@ -745,7 +783,7 @@ pub(super) fn open_body(tab: &mut Open, item: Option<&Item>, width: usize, rows:
 
 /// The section bar: each section, how many it has, the one up marked.
 pub(super) fn section_bar(tab: &Open, item: &Item, width: usize) -> Line {
-    let sections = sections(&tab.view);
+    let sections = sections(tab);
     let up = tab.projects.section.min(sections.len() - 1);
     let mut bar: Line = vec![(Style::Dim, "  ── ".into())];
     for (at, each) in sections.iter().enumerate() {
@@ -753,6 +791,11 @@ pub(super) fn section_bar(tab: &Open, item: &Item, width: usize) -> Line {
             Section::Files if !item.flow.files.is_empty() => format!(" {}", item.flow.files.len()),
             Section::Notes if !item.notes.is_empty() => format!(" {}", item.notes.len()),
             Section::Reports if item.flow.all_reports().len() > 1 => format!(" {}", item.flow.all_reports().len()),
+            Section::Audit => {
+                let audits = crate::audit_ops::for_board(&item.board.name);
+                let waiting = audits.iter().any(|a| a.status == crate::audit::Status::Proposed);
+                format!("{}{}", if audits.len() > 1 { format!(" {}", audits.len()) } else { String::new() }, if waiting { " [!]" } else { "" })
+            }
             _ => String::new(),
         };
         let text = format!("{}{count}", each.label());
@@ -792,6 +835,10 @@ fn section_body(tab: &mut Open, item: &Item, width: usize, room: usize, at: usiz
             let (lines, footer) = with_files(tab, &item.board, |tab| super::share_view::body(tab, width, room));
             let viewing = tab.projects.files.as_ref().is_some_and(|(_, state)| state.viewing());
             Shown { lines, hints: footer.hints, left: footer.left.into_iter().skip(1).collect(), viewing }
+        }
+        Section::Audit => {
+            let (lines, footer) = super::audit_view::embedded_body(tab, &item.board.name, width, room);
+            Shown { lines, hints: footer.hints, left: footer.left.into_iter().skip(1).collect(), viewing: false }
         }
         Section::Board => match &item.snapshot {
             Some(snapshot) => {
@@ -842,6 +889,12 @@ pub(super) fn wheel(tab: &mut Open, up: bool, row: usize, page: usize) {
     }
     let item = all[index].clone();
     let section = section(tab);
+    if section == Section::Audit {
+        if row >= tab.projects.files_at {
+            super::audit_view::wheel(tab, up);
+        }
+        return;
+    }
     if section == Section::Board {
         if row >= tab.projects.files_at {
             super::board_wheel(tab, up, row, page);
@@ -910,6 +963,13 @@ pub(super) fn key(tab: &mut Open, key: &KeyEvent, page: usize) -> Outcome {
         return Outcome::Stay;
     }
     let viewing = section(tab) == Section::Files && tab.projects.files.as_ref().is_some_and(|(_, state)| state.viewing());
+    // The audit section: the audit tab's own keys, plain ←→ aside.
+    if section(tab) == Section::Audit
+        && let Some(board) = current_board(tab)
+        && (super::audit_view::holds_keys(tab) || !(key.modifiers.is_empty() && matches!(key.code, KeyCode::Left | KeyCode::Right)))
+    {
+        return super::audit_view::embedded_key(tab, &board, key);
+    }
     if !viewing && section_step(tab, key) {
         return Outcome::Stay;
     }
@@ -1030,6 +1090,12 @@ pub(super) fn open_key(tab: &mut Open, item: Option<&Item>, key: &KeyEvent, page
         KeyCode::Char('n' | 'N' | 'p' | 'P') if ctrl => return None,
         _ => {}
     }
+    if section(tab) == Section::Audit
+        && let Some(board) = current_board(tab)
+        && (super::audit_view::holds_keys(tab) || !(key.modifiers.is_empty() && matches!(key.code, KeyCode::Left | KeyCode::Right)))
+    {
+        return Some(super::audit_view::embedded_key(tab, &board, key));
+    }
     if !viewing && section_step(tab, key) {
         return Some(Outcome::Stay);
     }
@@ -1090,7 +1156,7 @@ pub(super) fn pick(tab: &mut Open, index: usize) {
 
 /// A click on a section's name: it is shown.
 pub(super) fn pick_section(tab: &mut Open, index: usize) {
-    if index < sections(&tab.view).len() && tab.projects.section != index {
+    if index < sections(tab).len() && tab.projects.section != index {
         tab.projects.section = index;
         tab.projects.scroll = 0;
         tab.projects.pick = 0;

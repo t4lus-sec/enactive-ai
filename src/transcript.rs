@@ -55,6 +55,9 @@ pub fn gutter_width(columns: usize) -> usize {
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
+mod code;
+pub use code::CodeBlock;
+
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -606,6 +609,9 @@ pub struct Renderer {
     drawn_at: Option<Instant>,
     /// Display width of the open line as last drawn.
     open_width: usize,
+    /// Drawing aside, to find the conversation's fenced code
+    /// (`finding_code`): reads the entries, and marks its lines in them.
+    code: Option<code::Scan>,
 }
 
 impl Renderer {
@@ -628,7 +634,21 @@ impl Renderer {
             dirty: false,
             drawn_at: None,
             open_width: 0,
+            code: None,
         }
+    }
+
+    /// The same, drawing aside to find the fenced code in what it is given
+    /// (`transcript/code.rs`): its text carries marks, and is never for the
+    /// screen. `take_code` gives each block's text, `code_blocks` its rows.
+    pub fn finding_code(mut self) -> Self {
+        self.code = Some(code::Scan::default());
+        self
+    }
+
+    /// The text of each block found (`finding_code`), in order.
+    pub fn take_code(&mut self) -> Vec<String> {
+        self.code.take().map(code::Scan::finish).unwrap_or_default()
     }
 
     /// The same, for another agent's replies: `name>` in `style`.
@@ -640,6 +660,13 @@ impl Renderer {
 
     /// Write `entry`, which began at `first` and was last extended at `last`.
     pub fn apply(&mut self, out: &mut Out, first: Instant, last: Instant, entry: &Entry) {
+        // A reply's tables are kept as written: laid out here, for the
+        // width this drawing has.
+        let laid = with_tables(entry, out.columns);
+        let entry = laid.as_ref().unwrap_or(entry);
+        let detail = self.detail;
+        let marked = self.code.as_mut().and_then(|code| code.mark(detail, entry));
+        let entry = marked.as_ref().unwrap_or(entry);
         match entry {
             // Some servers send an empty reasoning field with every reply chunk.
             Entry::Reasoning(text) if text.is_empty() => return,
@@ -1224,6 +1251,32 @@ impl Renderer {
     }
 }
 
+/// A reply's text with its tables laid out to fit a terminal `columns` wide
+/// (`markdown::lay_tables`): for what a line of the reply has once the
+/// collapsed gutter is taken out, the same in both modes. `None`: no table
+/// in it (or not a reply), drawn as it is.
+fn with_tables(entry: &Entry, columns: usize) -> Option<Entry> {
+    use std::borrow::Cow;
+    let width = (columns > 0).then(|| columns - gutter_width(columns));
+    match entry {
+        Entry::Answer(text) => match crate::markdown::lay_tables(text, width) {
+            Cow::Owned(laid) => Some(Entry::Answer(laid)),
+            Cow::Borrowed(_) => None,
+        },
+        Entry::AnswerTail(text) => match crate::markdown::lay_tables(text, width) {
+            Cow::Owned(laid) => Some(Entry::AnswerTail(laid)),
+            Cow::Borrowed(_) => None,
+        },
+        _ => None,
+    }
+}
+
+/// The fenced code in `rows`, cut from what a renderer `finding_code` drew,
+/// with the text of each block it found (`Renderer::take_code`).
+pub fn code_blocks(rows: &[String], texts: Vec<String>) -> Vec<CodeBlock> {
+    code::blocks(rows, texts)
+}
+
 fn tokens(chars: usize, chars_per_token: f64) -> usize {
     if chars == 0 { 0 } else { ((chars as f64 / chars_per_token.max(0.5)).round() as usize).max(1) }
 }
@@ -1404,6 +1457,43 @@ mod tests {
 
     fn answer(text: &str) -> Entry {
         Entry::Answer(text.to_string())
+    }
+
+    #[test]
+    fn a_reply_s_table_is_laid_out_for_the_width_each_time_it_is_drawn() {
+        // As the stream printer records a reply: its tables kept as written.
+        let mut stream = crate::markdown::MarkdownStream::new().keeping_tables();
+        let markdown = "The runs:\n\n| Engine | Notes |\n|---|---|\n| ds41d | experts on GPU, the rest paged from NVMe; steady over a long window |\n| vLLM | baseline; falls off past 90k tokens |\n\nDone.\n";
+        let mut entries = vec![Entry::Turn, Entry::Operator("the runs".into()), Entry::Answer(stream.push(markdown))];
+        entries.push(Entry::AnswerTail(stream.finish()));
+        let drawn = |detail: Detail, columns: usize| -> Vec<String> {
+            let at = Instant::now();
+            let mut renderer = Renderer::new(detail, 4.0);
+            let mut text = String::new();
+            let mut out = Out { text: &mut text, columns, wrapping: true };
+            for entry in &entries {
+                renderer.apply(&mut out, at, at, entry);
+            }
+            renderer.finish(&mut out);
+            screen(&text)
+        };
+        for detail in [Detail::Collapsed, Detail::Expanded] {
+            // Wide: every row of the table on one line.
+            let wide = drawn(detail, 120);
+            assert!(wide.iter().any(|row| row.contains("│ ds41d  │ experts on GPU, the rest paged from NVMe; steady over a long window │")), "{detail:?}: {wide:#?}");
+            // The same record at half the width: still a table, its borders
+            // whole on every row, inside the width.
+            let narrow = drawn(detail, 60);
+            let table: Vec<&String> = narrow.iter().filter(|row| row.contains('│') || row.contains('┌') || row.contains('└') || row.contains('├')).collect();
+            assert!(table.len() > 6, "{detail:?}: {narrow:#?}");
+            let width = UnicodeWidthStr::width(table[0].as_str());
+            assert!(width < 60 && table[0].trim_start().starts_with('┌') && table[0].ends_with('┐'), "{detail:?}: {narrow:#?}");
+            for row in &table {
+                assert_eq!(UnicodeWidthStr::width(row.as_str()), width, "{detail:?}: {narrow:#?}");
+                assert!(row.ends_with(['│', '┐', '┤', '┘']), "{detail:?}: {narrow:#?}");
+            }
+            assert!(narrow.iter().any(|row| row.trim() == "Done."), "{detail:?}: {narrow:#?}");
+        }
     }
 
     #[test]
