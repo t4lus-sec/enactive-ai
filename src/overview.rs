@@ -102,6 +102,9 @@ pub struct Snapshot {
     /// What is set for the next start, when it differs.
     #[serde(default)]
     pub machine_next: Option<bool>,
+    /// `S0MA_MACHINE` is set in the environment and overrides `data/machine.json`.
+    #[serde(default)]
+    pub machine_from_env: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

@@ -641,7 +641,14 @@ pub(super) fn body(tab: &mut Open, width: usize, rows: usize) -> (Vec<Line>, Foo
                         if *cut {
                             source.push_str(&format!("\n\n*… the first {} of {} · e opens all of it*", human_size(PREVIEW_BYTES), human_size(*size)));
                         }
-                        state.rendered = Some((path.clone(), stamp.clone(), fits, crate::markdown::render_lines(&source, fits)));
+                        let base = crate::share::receive_dir().join(path);
+                        let base_dir = base.parent();
+                        state.rendered = Some((
+                            path.clone(),
+                            stamp.clone(),
+                            fits,
+                            crate::markdown::render_lines_in(&source, fits, base_dir),
+                        ));
                     }
                     let rows = state.rendered.as_ref().map(|(_, _, _, rows)| rows.clone()).unwrap_or_default();
                     state.scroll = state.scroll.min(rows.len().saturating_sub(strip_rows));

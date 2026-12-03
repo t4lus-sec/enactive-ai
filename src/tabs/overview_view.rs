@@ -346,12 +346,17 @@ pub(super) fn body(tab: &mut Open, width: usize, rows_left: usize) -> (Vec<Line>
                 {
                     let name = |host: bool| if host { "this computer" } else { "its VM" };
                     let mut value = vec![(if snapshot.machine_host { Style::Warn } else { Style::Plain }, name(snapshot.machine_host).to_string())];
-                    if let Some(next) = snapshot.machine_next {
+                    if snapshot.machine_from_env {
+                        value.push((Style::Dim, " · from S0MA_MACHINE".into()));
+                    } else if let Some(next) = snapshot.machine_next {
                         value.push((Style::Work, format!(" → {} at the next start", name(next))));
                     }
                     value
                 },
-                "⏎ change".into(),
+                {
+                    let next = snapshot.machine_next.unwrap_or(snapshot.machine_host);
+                    format!("⏎ use {}", if next { "its VM" } else { "this computer" })
+                },
             ),
             Row::Sleep => (
                 "daily sleep".into(),

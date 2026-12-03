@@ -27,6 +27,7 @@ mod hippocampus;
 mod knowledge;
 mod line_edit;
 mod identity;
+mod image_render;
 mod input;
 mod jobs;
 mod kill;
@@ -305,6 +306,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A window onto a running agent works with its folders and machine,
     // however this terminal was started.
     session::take_environment(&root.join("data"));
+    // Re-apply machine mode after inheriting a running primary's environment,
+    // so attached terminals match the primary's active VM/host mode.
+    crate::vm::machine::init(&root.join("data"));
 
     // The agent's page (the alternate screen, the tab bar on top), for this agent
     // or a window onto a running one; the shell's screen comes back on the

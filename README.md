@@ -92,6 +92,25 @@ Endpoints, the VM, search and other settings are read from environment variables
 
 ## Building and running
 
+### Quick start (installs Kitty + builds + launches in Kitty)
+
+```bash
+./setup.sh
+```
+
+`setup.sh` installs **Kitty** automatically if it isn't present (for full-resolution inline terminal graphics and modern keyboard protocol support), builds the release binary, installs `enactive-ai` into `~/.local/bin`, and launches the harness in Kitty.
+
+Useful flags:
+- `./setup.sh --host` — configure host mode (run commands on this computer instead of a VM)
+- `./setup.sh --no-launch` — install Kitty, build, and install `enactive-ai` without launching
+- `./setup.sh --rebuild` — force a fresh release build
+
+After setup, run `enactive-ai` from any terminal (set `ENACTIVE_AI_NO_KITTY=1` to run in your current terminal instead of opening Kitty).
+
+Markdown images (`![alt](path)` and `data:image/...` URIs, including `/share/...` paths) render inline at native pixel resolution in Kitty/Ghostty via Kitty Unicode placeholders, and automatically fall back to 24-bit Unicode half-blocks in other terminals (override with `S0MA_IMAGES=kitty|blocks|off`).
+
+### Manual build
+
 ```bash
 cargo build --release
 cargo test            # around 1,400 unit and end-to-end tests

@@ -311,6 +311,7 @@ pub(super) fn trim_end(line: &mut Line) {
 pub(super) fn paint(previous: &[Line], frame: &[Line], cursor: Option<(u16, u16)>, width: usize) -> io::Result<()> {
     let mut bytes: Vec<u8> = Vec::with_capacity(16 * 1024);
     queue!(bytes, crossterm::terminal::BeginSynchronizedUpdate)?;
+    crate::image_render::flush_pending(&mut bytes)?;
     paint_to(&mut bytes, previous, frame, cursor, width)?;
     queue!(bytes, crossterm::terminal::EndSynchronizedUpdate)?;
     let mut stdout = io::stdout().lock();

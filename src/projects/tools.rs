@@ -93,7 +93,26 @@ fn rejected(error: impl Into<String>) -> String {
 
 /// A path inside projects/: cleaned, never out of it.
 fn clean(path: &str) -> Result<String, String> {
-    let mut path = path.trim().trim_start_matches('/');
+    let raw = path.trim();
+    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+        std::env::var("HOME")
+            .ok()
+            .filter(|home| !home.is_empty())
+            .map(|home| format!("{}/{}", home.trim_end_matches('/'), rest))
+            .unwrap_or_else(|| raw.to_string())
+    } else {
+        raw.to_string()
+    };
+    let mut path = expanded.as_str();
+    let share_projects = format!("{}/projects", crate::share::share_dir().trim_end_matches('/'));
+    let receive_projects = format!("{}/projects", crate::share::receive_dir().display().to_string().trim_end_matches('/'));
+    for root in [share_projects.as_str(), receive_projects.as_str()] {
+        if let Some(rest) = path.strip_prefix(root).filter(|r| r.is_empty() || r.starts_with('/')) {
+            path = rest;
+            break;
+        }
+    }
+    let mut path = path.trim_start_matches('/');
     for prefix in ["share/projects/", "projects/"] {
         path = path.strip_prefix(prefix).unwrap_or(path);
     }

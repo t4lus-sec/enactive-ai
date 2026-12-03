@@ -105,6 +105,11 @@ pub fn announce() -> Option<String> {
     Some(said)
 }
 
+/// Whether `S0MA_MACHINE` is overriding `data/machine.json` in this process.
+pub fn from_env() -> bool {
+    env_choice(|key| std::env::var(key).ok()).is_some()
+}
+
 /// The agent works on this computer, not in a VM (as this run started).
 pub fn on_host() -> bool {
     HOST.load(Ordering::SeqCst)
@@ -126,15 +131,48 @@ pub fn workspace() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// `/machine`, `/machine host|vm`; None for anything else.
+/// The current working directory of host netbox `session` (`main`, `lane-…`, etc.),
+/// if it is open on the host tmux server.
+pub fn netbox_cwd(session: &str) -> Option<PathBuf> {
+    if !on_host() {
+        return None;
+    }
+    let dir = TMUX_DIR.get()?;
+    let target = format!("s0ma-{session}:0.0");
+    let output = Command::new("tmux")
+        .args(["display-message", "-p", "-t", &target, "#{pane_current_path}"])
+        .env_remove("TMUX")
+        .env("TMUX_TMPDIR", dir)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+/// `/machine`, `/machine host|vm|toggle`; None for anything else.
 pub fn handle_command(command: &str) -> Option<Result<String, String>> {
+    handle_command_with(PATH.get().map(PathBuf::as_path), command)
+}
+
+fn handle_command_with(path: Option<&Path>, command: &str) -> Option<Result<String, String>> {
     let words: Vec<&str> = command.split_whitespace().collect();
-    Some(match words.as_slice() {
+    let lower: Vec<String> = words.iter().map(|word| word.to_ascii_lowercase()).collect();
+    let refs: Vec<&str> = lower.iter().map(String::as_str).collect();
+    Some(match refs.as_slice() {
         ["/machine"] | ["/machine", "status"] => Ok(status()),
-        ["/machine", choice @ ("host" | "vm")] => {
-            let host = *choice == "host";
-            let Some(path) = PATH.get() else { return Some(Err("[machine] not available in this process".into())) };
+        ["/machine", choice @ ("host" | "local" | "same" | "this" | "vm" | "toggle")] => {
+            let Some(path) = path else { return Some(Err("[machine] not available in this process".into())) };
             let mut saved = read(path);
+            let host = match *choice {
+                "vm" => false,
+                "toggle" => !saved.host,
+                _ => true,
+            };
             saved.host = host;
             if let Err(error) = write(path, &saved) {
                 return Some(Err(format!("[machine] {error}")));
@@ -151,12 +189,12 @@ pub fn handle_command(command: &str) -> Option<Result<String, String>> {
             if host && !saved.approval_given && !crate::approval::enabled() {
                 said.push_str(". Approval mode will be on when it starts");
             }
-            if std::env::var("S0MA_MACHINE").is_ok_and(|value| !value.trim().is_empty()) {
+            if from_env() {
                 said.push_str("; S0MA_MACHINE is set and wins until it is unset");
             }
             Ok(said)
         }
-        ["/machine", ..] => Err("[machine] /machine host (this computer) or /machine vm".into()),
+        ["/machine", ..] => Err("[machine] /machine host (this computer), /machine vm, or /machine toggle".into()),
         _ => return None,
     })
 }
@@ -167,9 +205,10 @@ pub fn status() -> String {
     } else {
         "its VM".to_string()
     };
+    let env_note = if from_env() { " (from S0MA_MACHINE)" } else { "" };
     match pending() {
-        Some(next) => format!("[machine] {now}; {} from the next start", if next { "this computer" } else { "its VM" }),
-        None => format!("[machine] {now}"),
+        Some(next) => format!("[machine] {now}{env_note}; {} from the next start", if next { "this computer" } else { "its VM" }),
+        None => format!("[machine] {now}{env_note}"),
     }
 }
 
@@ -251,6 +290,9 @@ pub fn agent_command(request: &Value) -> Result<Value, Box<dyn std::error::Error
                 .args([timeout, "bash", "-c", &command])
                 .current_dir(if start.is_dir() { start.clone() } else { PathBuf::from("/") })
                 .env_remove("TMUX")
+                // Never expose the harness's API keys to commands the agent runs here.
+                .env_remove("S0MA_LLM_API_KEY")
+                .env_remove("S0MA_BRAVE_API_KEY")
                 // Where a new shell starts (`crate::vm::netboxes::setup_script`).
                 .env("S0MA_WORKDIR", &start)
                 .stdin(Stdio::null())
@@ -348,5 +390,27 @@ mod tests {
         assert!(agent_command(&json!({"execute": "guest-exec-status", "arguments": {"pid": 1}})).is_err());
         assert!(agent_command(&json!({"execute": "guest-file-open", "arguments": {}})).is_err());
         assert!(agent_command(&json!({"execute": "guest-exec", "arguments": {"arg": ["1; rm", "eA=="]}})).is_err(), "a timeout is digits");
+    }
+
+    #[test]
+    fn machine_command_accepts_host_aliases_vm_and_toggle() {
+        let dir = std::env::temp_dir().join(format!("s0ma-machine-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("machine.json");
+
+        assert!(handle_command_with(Some(&path), "/machine host").unwrap().is_ok());
+        assert!(read(&path).host);
+        assert!(handle_command_with(Some(&path), "/machine vm").unwrap().is_ok());
+        assert!(!read(&path).host);
+        assert!(handle_command_with(Some(&path), "/machine same").unwrap().is_ok());
+        assert!(read(&path).host);
+        assert!(handle_command_with(Some(&path), "/machine toggle").unwrap().is_ok());
+        assert!(!read(&path).host);
+        assert!(handle_command_with(Some(&path), "/machine local").unwrap().is_ok());
+        assert!(read(&path).host);
+        assert!(handle_command_with(Some(&path), "/machine bogus").unwrap().is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

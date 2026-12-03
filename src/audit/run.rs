@@ -1228,12 +1228,26 @@ pub fn remove_files(audit: &Audit) -> std::result::Result<Vec<String>, String> {
             Err(error) => problems.push(format!("{folder}: {error}")),
         }
     }
-    let shared = std::path::Path::new(&crate::share::share_dir()).join("audits").join(&audit.name);
-    if shared.exists() {
-        match std::fs::remove_dir_all(&shared) {
-            Ok(()) => removed.push(format!("/share/audits/{}/", audit.name)),
-            Err(error) => problems.push(format!("/share/audits/{}/: {error}", audit.name)),
+    let share_dir = crate::share::share_dir();
+    let local_shared = crate::share::receive_dir().join("audits").join(&audit.name);
+    let mut removed_shared = false;
+    if local_shared.exists() {
+        match std::fs::remove_dir_all(&local_shared) {
+            Ok(()) => removed_shared = true,
+            Err(error) => problems.push(format!("{}: {error}", local_shared.display())),
         }
+    }
+    if !crate::vm::machine::on_host() {
+        let remote_shared = format!("{}/audits/{}", share_dir.trim_end_matches('/'), audit.name);
+        let script = format!("if [ -e {d} ]; then rm -rf -- {d} && echo REMOVED; fi", d = q(&remote_shared));
+        match machine(&script, 60) {
+            Ok(ran) if ran.stdout.contains("REMOVED") => removed_shared = true,
+            Ok(_) => {}
+            Err(error) => problems.push(format!("{remote_shared}: {error}")),
+        }
+    }
+    if removed_shared {
+        removed.push(format!("{}/audits/{}/", share_dir.trim_end_matches('/'), audit.name));
     }
     if problems.is_empty() { Ok(removed) } else { Err(problems.join("; ")) }
 }

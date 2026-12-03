@@ -154,6 +154,11 @@ pub fn send(path: &Path, dir: &str, run: &mut dyn FnMut(&str, u64) -> Result<Ran
             human_size(MAX_SEND_BYTES)
         ));
     }
+    if crate::vm::machine::on_host()
+        && path.parent().is_some_and(|parent| crate::share::sync::same_folder(parent, Path::new(dir)))
+    {
+        return Err(format!("is already in {}", crate::share::sync::home_short(Path::new(dir))));
+    }
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -165,12 +170,17 @@ pub fn send(path: &Path, dir: &str, run: &mut dyn FnMut(&str, u64) -> Result<Ran
 
     // A hidden temp file beside where it will go, so the last step is a rename
     // within one directory.
+    let ensure_dir = if crate::vm::machine::on_host() {
+        "mkdir -p \"$d\" || { echo \"cannot make $d\" >&2; exit 3; }"
+    } else {
+        "[ -d \"$d\" ] || { echo \"$d does not exist on s0ma's machine; setup-legion.sh creates it\" >&2; exit 3; }"
+    };
     let prepare = format!(
         "d={dir}\n\
-         [ -d \"$d\" ] || {{ echo \"$d does not exist on s0ma's machine; setup-legion.sh creates it\" >&2; exit 3; }}\n\
+         {ensure_dir}\n\
          [ -w \"$d\" ] || {{ echo \"$d is not writable by $(id -un)\" >&2; exit 4; }}\n\
          mktemp \"$d/.send.XXXXXXXX\"",
-        dir = crate::util::shell_quote(dir)
+        dir = crate::util::shell_quote(dir),
     );
     let temp = step(run, &prepare)?.stdout.trim().to_string();
     if temp.is_empty() {
@@ -299,7 +309,37 @@ pub fn execute(call: &crate::types::ToolCall) -> Result<String, Box<dyn std::err
         })
         .to_string());
     }
-    let received = receive(&args.path, args.name.as_deref(), &receive_dir(), &mut run_on_machine)?;
+    let dest_dir = receive_dir();
+    if crate::vm::machine::on_host() {
+        let trimmed = args.path.trim();
+        let candidate = if let Some(rest) = trimmed.strip_prefix("~/") {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(rest)).unwrap_or_else(|| PathBuf::from(trimmed))
+        } else if Path::new(trimmed).is_absolute() {
+            PathBuf::from(trimmed)
+        } else {
+            crate::vm::machine::workspace().join(trimmed)
+        };
+        if let Ok(resolved) = std::fs::canonicalize(&candidate)
+            && resolved.is_file()
+            && resolved.parent().is_some_and(|parent| crate::share::sync::same_folder(parent, &dest_dir))
+            && let Some(own_name) = resolved.file_name().and_then(|n| n.to_str())
+            && args.name.as_deref().is_none_or(|wanted| wanted.trim() == own_name)
+        {
+            let bytes = std::fs::read(&resolved)?;
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            return Ok(serde_json::json!({
+                "ok": true,
+                "sent": resolved.display().to_string(),
+                "to": resolved.display().to_string(),
+                "bytes": bytes.len() as u64,
+                "sha256": digest,
+                "already_there": true,
+                "note": "In host mode this file is already directly in the operator's receive folder; no duplicate copy was made."
+            })
+            .to_string());
+        }
+    }
+    let received = receive(&args.path, args.name.as_deref(), &dest_dir, &mut run_on_machine)?;
     crate::llm::background_status(format_args!(
         "[share] s0ma sent {} → {}",
         received.source,

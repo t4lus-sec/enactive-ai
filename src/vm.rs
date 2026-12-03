@@ -47,6 +47,11 @@ fn vm_name() -> &'static str {
     NAME.get_or_init(|| chosen_setting("S0MA_VM_NAME", DEFAULT_VM_NAME)).as_str()
 }
 
+/// Which machine an audit record names: `"host"` in host mode, else the VM name.
+fn audit_machine() -> &'static str {
+    if crate::vm::machine::on_host() { "host" } else { vm_name() }
+}
+
 /// One of these settings as configured, or `fallback`. An unset, blank or
 /// whitespace-only override leaves the default in place rather than handing
 /// virsh an empty domain name or connection string.
@@ -192,24 +197,36 @@ fn execute_netbox(call: &ToolCall) -> Result<String, Box<dyn Error>> {
                 "The operator has taken control of {}: you cannot type there until it is handed back.{after}", crate::vm::netboxes::display(&name))}).to_string());
         }
     }
-    // Approval mode: what would be typed or pressed waits for the operator.
+    // Approval mode (and always when modifying the agent's own directory):
+    // what would be typed or pressed waits for the operator.
     if !read {
         let shown = crate::vm::netboxes::display(&name);
-        let (what, detail) = match call.function.name.as_str() {
+        let shell_cwd = crate::vm::machine::netbox_cwd(&session);
+        let (what, detail, self_edit) = match call.function.name.as_str() {
             "shell_key" | "netbox_key" => {
                 let key = object.get("key").and_then(Value::as_str).unwrap_or("a key");
-                (format!("press {key} in {shown}"), String::new())
+                let submits = matches!(
+                    key.trim().to_ascii_lowercase().as_str(),
+                    "enter" | "return" | "ctrl_m" | "ctrl_j" | "c-m" | "c-j"
+                );
+                let self_edit = submits.then(|| crate::approval::cwd_in_self_dir(shell_cwd.as_deref())).flatten();
+                (format!("press {key} in {shown}"), String::new(), self_edit)
             }
             _ => {
                 let text = object.get("text").and_then(Value::as_str).unwrap_or_default();
                 // Enter after it unless the call says not: then it runs.
                 let enter = object.get("enter").and_then(Value::as_bool).unwrap_or(true);
                 let then = if enter { ", then press enter" } else { " (no enter)" };
-                (format!("type into {shown}{then}"), text.to_string())
+                let self_edit = crate::approval::self_edit_for_command(text, shell_cwd.as_deref());
+                (format!("type into {shown}{then}"), text.to_string(), self_edit)
             }
         };
         let reason = object.get("why").and_then(Value::as_str).unwrap_or_default();
-        if let Err(why) = crate::approval::ask_why(&what, reason, &detail) {
+        let outcome = match self_edit {
+            Some(dir) => crate::approval::ask_self_edit(&what, reason, &detail, &dir),
+            None => crate::approval::ask_why(&what, reason, &detail),
+        };
+        if let Err(why) = outcome {
             return Ok(json!({"ok": false, "shell": name, "error": why}).to_string());
         }
     }
@@ -439,7 +456,7 @@ fn start_background_command(command_id: &str, command: &str) -> Result<String, B
         timestamp: Utc::now(),
         command_id,
         event: "started",
-        vm: vm_name(),
+        vm: audit_machine(),
         command,
         timeout_secs: 0,
         exit_code: None,
@@ -459,7 +476,7 @@ fn start_background_command(command_id: &str, command: &str) -> Result<String, B
                 timestamp: Utc::now(),
                 command_id,
                 event: "failed",
-                vm: vm_name(),
+                vm: audit_machine(),
                 command,
                 timeout_secs: 0,
                 exit_code: None,
@@ -478,7 +495,7 @@ fn start_background_command(command_id: &str, command: &str) -> Result<String, B
         timestamp: Utc::now(),
         command_id,
         event: "background",
-        vm: vm_name(),
+        vm: audit_machine(),
         command,
         timeout_secs: 0,
         exit_code: None,
@@ -538,7 +555,7 @@ impl Audit<'_> {
             timestamp: Utc::now(),
             command_id: self.command_id,
             event,
-            vm: vm_name(),
+            vm: audit_machine(),
             command: self.command,
             timeout_secs: self.timeout_secs,
             exit_code,
@@ -565,18 +582,40 @@ fn execute_vm_exec(call: &ToolCall) -> Result<String, Box<dyn Error>> {
         );
     }
 
-    // Approval mode: the command waits for the operator before anything else.
+    // Approval mode (and always when modifying the agent's own directory):
+    // the command waits for the operator before anything else.
     let worker_run = crate::exec_feed::owner();
-    let approved = crate::approval::enabled();
+    let target_netbox = if args.background {
+        None
+    } else if let Some(run_id) = &worker_run {
+        Some(crate::vm::netboxes::worker_name(run_id))
+    } else {
+        Some(args.netbox.clone().map(|name| crate::vm::netboxes::canonical(&name)).unwrap_or_else(crate::vm::netboxes::working))
+    };
+    let self_edit = if let Some(netbox) = &target_netbox {
+        let primary_cwd = crate::vm::machine::netbox_cwd(&crate::vm::netboxes::session_of(netbox));
+        let lane_cwd = (!crate::vm::netboxes::is_lane(netbox) && worker_run.is_none())
+            .then(|| crate::vm::machine::netbox_cwd(&crate::vm::netboxes::session_of(&crate::vm::netboxes::lane_of(netbox))))
+            .flatten();
+        crate::approval::self_edit_for_command(&args.command, primary_cwd.as_deref())
+            .or_else(|| lane_cwd.as_deref().and_then(|c| crate::approval::self_edit_for_command(&args.command, Some(c))))
+    } else {
+        crate::approval::self_edit_for_command(&args.command, None)
+    };
+    let approved = crate::approval::enabled() || self_edit.is_some();
     {
         let place = if args.background {
             "in the background".to_string()
         } else if worker_run.is_some() {
             "its shell".to_string()
         } else {
-            crate::vm::netboxes::display(&args.netbox.clone().map(|name| crate::vm::netboxes::canonical(&name)).unwrap_or_else(crate::vm::netboxes::working))
+            crate::vm::netboxes::display(target_netbox.as_deref().unwrap_or(NETBOX))
         };
-        if let Err(refused) = crate::approval::ask_why(&format!("run in {place}"), args.why.as_deref().unwrap_or_default(), &args.command) {
+        let outcome = match self_edit {
+            Some(dir) => crate::approval::ask_self_edit(&format!("run in {place}"), args.why.as_deref().unwrap_or_default(), &args.command, &dir),
+            None => crate::approval::ask_why(&format!("run in {place}"), args.why.as_deref().unwrap_or_default(), &args.command),
+        };
+        if let Err(refused) = outcome {
             return Ok(json!({"ok": false, "error": refused}).to_string());
         }
     }
@@ -664,7 +703,14 @@ fn execute_vm_exec(call: &ToolCall) -> Result<String, Box<dyn Error>> {
     let audit = Audit { command_id: &command_id, command: &args.command, timeout_secs: args.timeout_secs, netbox: None, account: account.as_deref() };
 
     let guest_command = match &account {
-        Some(user) => crate::vm::netboxes::as_user(user, &format!("cd /workspace 2>/dev/null || cd; {}", args.command)),
+        Some(user) => {
+            let start = if crate::vm::machine::on_host() {
+                crate::util::shell_quote(&crate::vm::machine::workspace().display().to_string())
+            } else {
+                "/workspace".to_string()
+            };
+            crate::vm::netboxes::as_user(user, &format!("cd {start} 2>/dev/null || cd; {}", args.command))
+        }
         None => args.command.clone(),
     };
     let outcome = match run_guest_command(&guest_command, args.timeout_secs) {
@@ -684,7 +730,7 @@ fn execute_vm_exec(call: &ToolCall) -> Result<String, Box<dyn Error>> {
                 timestamp: Utc::now(),
                 command_id: &command_id,
                 event: "finished",
-                vm: vm_name(),
+                vm: audit_machine(),
                 command: &args.command,
                 timeout_secs: args.timeout_secs,
                 exit_code: result.exit_code,
@@ -1078,14 +1124,19 @@ fn post_edit_diagnostics(command_id: &str, command: &str, duration_ms: u128) -> 
     if paths.is_empty() {
         return Ok(None);
     }
-    let script = crate::edit_check::script(&paths, &dirs, crate::edit_check::WORKDIR, crate::edit_check::window(duration_ms));
+    let workdir = if crate::vm::machine::on_host() {
+        crate::vm::machine::workspace().display().to_string()
+    } else {
+        crate::edit_check::WORKDIR.to_string()
+    };
+    let script = crate::edit_check::script(&paths, &dirs, &workdir, crate::edit_check::window(duration_ms));
     let audited = format!("[harness post-edit check after {command_id}] {}", paths.join(" "));
     let audit = |event: &str, error: Option<&str>| {
         append_audit(&VmAuditEvent {
             timestamp: Utc::now(),
             command_id,
             event,
-            vm: vm_name(),
+            vm: audit_machine(),
             command: &audited,
             timeout_secs: EDIT_CHECK_TIMEOUT_SECS,
             exit_code: None,
@@ -1745,7 +1796,7 @@ pub(crate) fn audit_detached(event: &str, command: &str) -> Result<(), Box<dyn E
         timestamp: Utc::now(),
         command_id: &new_command_id(),
         event,
-        vm: vm_name(),
+        vm: audit_machine(),
         command,
         timeout_secs: 0,
         exit_code: None,
@@ -1790,7 +1841,11 @@ impl crate::board::TestRunner for GoalTest {
         if let Some(run) = crate::audit::run::command(command) {
             return Ok(run);
         }
-        crate::approval::ask_why("run the goal test", "", command)?;
+        if let Some(dir) = crate::approval::self_edit_for_command(command, None) {
+            crate::approval::ask_self_edit("run the goal test", "", command, &dir)?;
+        } else {
+            crate::approval::ask_why("run the goal test", "", command)?;
+        }
         match run_guest_command(command, timeout_secs)? {
             GuestCommandOutcome::Exited(result) => Ok(crate::board::TestRun {
                 exit_code: result.exit_code,

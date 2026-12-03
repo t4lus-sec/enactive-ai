@@ -131,6 +131,15 @@ impl Client {
                     Self::handshake(Box::new(stdio), &router, config.protocol, deadline).map_err(|e| e.message)
                 })
             }
+            Endpoint::Vm { command, args, env, cwd, address, port } if crate::vm::machine::on_host() => {
+                let _ = (address, port);
+                let fallback = crate::vm::machine::workspace();
+                let dir = cwd.as_deref().or_else(|| fallback.is_dir().then_some(fallback.as_path()));
+                let spec = StdioSpec { command, args, env, cwd: dir, inherit_env: false };
+                LineStream::spawn(spec, Arc::clone(&router)).and_then(|stdio| {
+                    Self::handshake(Box::new(stdio), &router, config.protocol, deadline).map_err(|e| e.message)
+                })
+            }
             Endpoint::Vm { command, args, env, cwd, address, port } => {
                 let spec = guest::Launch {
                     name: &config.name,

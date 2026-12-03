@@ -133,6 +133,7 @@ pub fn leave_with(last: &[String]) {
         let mut stdout = io::stdout().lock();
         let _ = write!(stdout, "\x1b[r\x1b[?1049l");
         if !last.is_empty() {
+            let _ = crate::image_render::flush_pending(&mut stdout);
             let _ = write!(stdout, "{}\x1b[0m\r\n", last.join("\r\n"));
         }
         let _ = stdout.flush();

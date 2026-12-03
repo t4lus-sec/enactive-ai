@@ -803,7 +803,7 @@ pub fn execute(boards: &BoardStore, call: &ToolCall, share: &str, run: Run) -> R
             Ok(json!({
                 "ok": true,
                 "stage": "review",
-                "folder": format!("/share/{}", folder(&board.name)),
+                "folder": format!("{}/{}", share.trim_end_matches('/'), folder(&board.name)),
                 "files_copied": flow.files.len(),
                 "bytes": flow.files.iter().map(|file| file.bytes).sum::<u64>(),
                 "note": (if board.status == BoardStatus::ProposedExhausted {
@@ -915,7 +915,7 @@ pub fn read_extra(boards: &BoardStore, board: &Board) -> Result<Option<Value>> {
         "round": flow.round,
         "write_up_due": flow.stage() == Stage::Working && !flow.reported()
             && matches!(board.status, BoardStatus::Solved | BoardStatus::ProposedSolved | BoardStatus::ProposedExhausted),
-        "folder": format!("/share/{}", folder(&board.name)),
+        "folder": format!("{}/{}", crate::share::share_dir().trim_end_matches('/'), folder(&board.name)),
         "review": notes.iter().map(|note| json!({"id": note.id, "round": note.round,
             "from_operator": note.text, "your_answer": note.answer})).collect::<Vec<_>>(),
     })))
@@ -1276,7 +1276,7 @@ pub fn take_turn() -> Option<String> {
 /// The verifier's task: the board, where the work is, what to check, and
 /// the shape of its report. It knows nothing else of the work.
 pub fn verifier_task(board: &Board) -> String {
-    let dir = format!("/share/{}", folder(&board.name));
+    let dir = format!("{}/{}", crate::share::share_dir().trim_end_matches('/'), folder(&board.name));
     format!(
         "Verify board '{name}' for the operator, independently.\n\n\
          s0ma finished this piece of work and wrote it up. You check it, on your own: do not trust the write-up, \

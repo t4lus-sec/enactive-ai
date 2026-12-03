@@ -88,6 +88,11 @@ pub(crate) struct SyncState {
     /// A round has run: what was here before it is not news.
     #[serde(default)]
     primed: bool,
+    /// Host mode used the shared folder directly since the last VM sync round:
+    /// the next VM round catches up quietly without blaming those changes on
+    /// the operator in `[SHARED FILES]`.
+    #[serde(default)]
+    host_ran: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -318,8 +323,11 @@ pub(crate) fn round(root: &Path, dir: &str, state: &mut SyncState, run: Run) -> 
     let mut local = scan(root);
     // The first round: what was already here is announced by name only.
     let first = !state.primed;
+    // Returning from host mode: changes made while running directly on the host
+    // sync back to the VM without generating fake "[SHARED FILES]" operator diffs.
+    let quiet_notes = state.host_ran;
     let mut did = Vec::new();
-    moves(root, dir, &mut local, &mut remote, state, run, &mut did);
+    moves(root, dir, &mut local, &mut remote, state, run, quiet_notes, &mut did);
     let paths: BTreeSet<String> = local.keys().chain(remote.keys()).chain(state.files.keys()).cloned().collect();
     for path in paths {
         let (here, there) = (local.get(&path), remote.get(&path));
@@ -376,14 +384,14 @@ pub(crate) fn round(root: &Path, dir: &str, state: &mut SyncState, run: Run) -> 
                 forget_base(root, &path);
                 Ok(None)
             }
-            Step::Upload => upload(root, dir, &path, here.expect("here"), there, base.as_ref(), first, state, run),
+            Step::Upload => upload(root, dir, &path, here.expect("here"), there, base.as_ref(), first, quiet_notes, state, run),
             // A log changed there: merged by line id, whether or not it
             // changed here too.
             Step::Download | Step::Compare if is_log(&path) && here.is_some() => {
                 merge_log(root, dir, &path, here.expect("here"), there.expect("there"), &local, &remote, state, run)
             }
             Step::Download => download(root, dir, &path, here, there.expect("there"), state, run),
-            Step::Compare if is_page(&path) => merge_page(root, dir, &path, here.expect("here"), there.expect("there"), &local, &remote, state, run),
+            Step::Compare if is_page(&path) => merge_page(root, dir, &path, here.expect("here"), there.expect("there"), &local, &remote, quiet_notes, state, run),
             Step::Compare => compare(root, dir, &path, here.expect("here"), there.expect("there"), &local, &remote, state, run),
             Step::DeleteRemote => {
                 let there = there.expect("there");
@@ -391,7 +399,7 @@ pub(crate) fn round(root: &Path, dir: &str, state: &mut SyncState, run: Run) -> 
                     Ok(()) => {
                         state.files.remove(&path);
                         forget_base(root, &path);
-                        if !quiet(&path) {
+                        if !quiet(&path) && !quiet_notes {
                             crate::share::files::record(Change::Removed { path: path.clone() });
                         }
                         Ok(Some(format!("deleted {path} on s0ma's side")))
@@ -429,6 +437,7 @@ pub(crate) fn round(root: &Path, dir: &str, state: &mut SyncState, run: Run) -> 
         }
     }
     state.primed = true;
+    state.host_ran = false;
     Ok(did)
 }
 
@@ -441,6 +450,7 @@ fn upload(
     there: Option<&RemoteFile>,
     base: Option<&Synced>,
     first: bool,
+    quiet_notes: bool,
     state: &mut SyncState,
     run: Run,
 ) -> Result<Option<String>, String> {
@@ -454,12 +464,16 @@ fn upload(
     }
     drop(locked);
     // For the agent: what it was, when it is text small enough to show a diff.
-    let before = match (there, base) {
-        (Some(there), Some(_)) if there.bytes <= 256 * 1024 => crate::share::files::read(dir, path, there.bytes.max(1), true, run)
-            .ok()
-            .filter(|read| read.stamp == there.stamp)
-            .and_then(|read| crate::share::files::text_of(&read.bytes).map(str::to_string)),
-        _ => None,
+    let before = if quiet_notes {
+        None
+    } else {
+        match (there, base) {
+            (Some(there), Some(_)) if there.bytes <= 256 * 1024 => crate::share::files::read(dir, path, there.bytes.max(1), true, run)
+                .ok()
+                .filter(|read| read.stamp == there.stamp)
+                .and_then(|read| crate::share::files::text_of(&read.bytes).map(str::to_string)),
+            _ => None,
+        }
     };
     let expect = there.map_or(Expect::New, |there| Expect::Stamp(there.stamp.clone()));
     let stamp = match crate::share::files::write(dir, path, &bytes, &expect, run) {
@@ -471,7 +485,7 @@ fn upload(
     keep_base(root, path, &bytes);
     crate::tabs::share_seen(dir, path, &stamp);
     wrote(dir, path, &stamp);
-    if quiet(path) {
+    if quiet(path) || quiet_notes {
         return Ok(Some(format!("{path} → s0ma")));
     }
     let after = crate::share::files::text_of(&bytes).and_then(crate::share::files::carried);
@@ -542,6 +556,7 @@ fn compare(
 /// a path gone from one side while the other still has it as it was, and a
 /// new path on the first side holding the same file (one only). The maps
 /// and records follow, so the paths' own rules find nothing left to do.
+#[allow(clippy::too_many_arguments)]
 fn moves(
     root: &Path,
     dir: &str,
@@ -549,6 +564,7 @@ fn moves(
     remote: &mut BTreeMap<String, RemoteFile>,
     state: &mut SyncState,
     run: Run,
+    quiet_notes: bool,
     did: &mut Vec<String>,
 ) {
     let bases: Vec<(String, Synced)> = state.files.iter().map(|(path, base)| (path.clone(), base.clone())).collect();
@@ -575,7 +591,7 @@ fn moves(
                     move_base(root, &from, to);
                     crate::tabs::share_seen(dir, to, &stamp);
                     wrote(dir, to, &stamp);
-                    if !quiet(to) {
+                    if !quiet(to) && !quiet_notes {
                         crate::share::files::record(Change::Moved { from: from.clone(), to: to.clone() });
                     }
                     did.push(format!("{from} → {to} on s0ma's side"));
@@ -723,6 +739,7 @@ fn merge_page(
     there: &RemoteFile,
     local: &BTreeMap<String, LocalFile>,
     remote: &BTreeMap<String, RemoteFile>,
+    quiet_notes: bool,
     state: &mut SyncState,
     run: Run,
 ) -> Result<Option<String>, String> {
@@ -747,13 +764,15 @@ fn merge_page(
             Ok(stamp) => {
                 crate::tabs::share_seen(dir, path, &stamp);
                 wrote(dir, path, &stamp);
-                crate::share::files::record(Change::Edited {
-                    path: path.to_string(),
-                    before_stamp: theirs_stamp,
-                    before: crate::share::files::carried(&theirs),
-                    after: crate::share::files::carried(&text),
-                    stamp: stamp.clone(),
-                });
+                if !quiet_notes {
+                    crate::share::files::record(Change::Edited {
+                        path: path.to_string(),
+                        before_stamp: theirs_stamp,
+                        before: crate::share::files::carried(&theirs),
+                        after: crate::share::files::carried(&text),
+                        stamp: stamp.clone(),
+                    });
+                }
                 stamp
             }
             // Changed there again: merged again next round, from the same base.
@@ -780,10 +799,53 @@ fn save(root: &Path, state: &SyncState) {
     let _ = crate::util::write_atomic(&root.join(STATE_FILE), json);
 }
 
+/// Normalize a path string for comparison when canonicalization is unavailable
+/// (trailing slashes stripped, leading `~/` expanded against `HOME`).
+fn normalized_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(rest)).unwrap_or_else(|| path.to_path_buf())
+    } else if raw == "~" {
+        std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let text = expanded.to_string_lossy();
+    let trimmed = text.trim_end_matches('/');
+    if trimmed.is_empty() && text.starts_with('/') { PathBuf::from("/") } else { PathBuf::from(trimmed) }
+}
+
+/// True when `a` and `b` refer to the same directory (resolving symlinks when
+/// both exist, and normalizing `~/` and trailing slashes otherwise).
+pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
+    let na = normalized_path(a);
+    let nb = normalized_path(b);
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(&na), std::fs::canonicalize(&nb)) {
+        return ca == cb;
+    }
+    na == nb
+}
+
+/// Record in an existing `.s0ma-sync.json` that host mode worked directly in
+/// `root`, so a later return to VM mode syncs changes cleanly without
+/// misattributing host agent writes as operator edits.
+pub(crate) fn mark_host_session(root: &Path) {
+    if !root.join(STATE_FILE).exists() {
+        return;
+    }
+    let mut state = load(root);
+    if !state.host_ran {
+        state.host_ran = true;
+        save(root, &state);
+    }
+}
+
 struct Status {
     root: PathBuf,
     dir: String,
     problem: Option<String>,
+    /// Host mode where `dir` IS `root` (no mirror thread runs).
+    local_only: bool,
 }
 
 static STATUS: Mutex<Option<Status>> = Mutex::new(None);
@@ -802,14 +864,19 @@ fn status<T>(read: impl FnOnce(&Status) -> Option<T>) -> Option<T> {
     None
 }
 
-/// For the share tab: `⇄ ~/s0ma-share`, and why it is paused, if it is.
+/// For the share tab: `⇄ ~/s0ma-share` (or `local ~/s0ma-share` in host mode),
+/// and why it is paused, if it is.
 pub fn label() -> Option<(String, Option<String>)> {
-    status(|status| Some((format!("⇄ {}", home_short(&status.root)), status.problem.clone())))
+    status(|status| {
+        let prefix = if status.local_only { "local" } else { "⇄" };
+        Some((format!("{prefix} {}", home_short(&status.root)), status.problem.clone()))
+    })
 }
 
-/// Where a file of `/share` is on the operator's machine, while they are in step.
+/// Where a file of `/share` is on the operator's machine, while they are in step
+/// (or directly on this computer in host mode).
 pub fn local_path(dir: &str, path: &str) -> Option<PathBuf> {
-    status(|status| (status.dir == dir).then(|| status.root.join(path)))
+    status(|status| same_folder(Path::new(&status.dir), Path::new(dir)).then(|| status.root.join(path)))
 }
 
 /// What the sync is doing, for an attached terminal's share tab: its
@@ -820,6 +887,9 @@ pub struct Report {
     pub root: Option<PathBuf>,
     pub dir: String,
     pub problem: Option<String>,
+    /// Host mode: `dir` is `root` itself, not mirrored.
+    #[serde(default)]
+    pub local_only: bool,
     /// (folder, path, stamp) of each file written, oldest first.
     pub wrote: Vec<(String, String, String)>,
     /// To ask from next time.
@@ -843,11 +913,11 @@ fn wrote(dir: &str, path: &str, stamp: &str) {
 }
 
 pub fn report(since: u64) -> Report {
-    let (root, dir, problem) = STATUS
+    let (root, dir, problem, local_only) = STATUS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .as_ref()
-        .map(|status| (Some(status.root.clone()), status.dir.clone(), status.problem.clone()))
+        .map(|status| (Some(status.root.clone()), status.dir.clone(), status.problem.clone(), status.local_only))
         .unwrap_or_default();
     let wrote = WROTE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     // A mark from before this agent started (the terminal attached to the
@@ -857,6 +927,7 @@ pub fn report(since: u64) -> Report {
         root,
         dir,
         problem,
+        local_only,
         wrote: wrote.1.iter().filter(|(mark, ..)| *mark > since).map(|(_, dir, path, stamp)| (dir.clone(), path.clone(), stamp.clone())).collect(),
         mark: wrote.0,
     }
@@ -864,7 +935,7 @@ pub fn report(since: u64) -> Report {
 
 /// On an attached terminal: the status `report` gave.
 pub fn mirror(report: Report) {
-    let status = report.root.map(|root| Status { root, dir: report.dir, problem: report.problem });
+    let status = report.root.map(|root| Status { root, dir: report.dir, problem: report.problem, local_only: report.local_only });
     *MIRRORED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = status;
 }
 
@@ -881,17 +952,25 @@ pub fn start() {
     if cfg!(test) {
         return;
     }
+    let root = crate::share::receive_dir();
+    let dir = crate::share::share_dir();
+    // Host mode: the shared folder is this computer's, with nothing to sync.
+    // Still make sure the folder exists, mark any existing VM sync state so a
+    // later return to VM mode catches up quietly, and publish local status so
+    // the share tab (`Alt+S`) knows files are already on this computer.
+    if crate::vm::machine::on_host() && same_folder(&root, Path::new(&dir)) {
+        let _ = std::fs::create_dir_all(&root);
+        mark_host_session(&root);
+        if let Ok(mut status) = STATUS.lock() {
+            *status = Some(Status { root, dir, problem: None, local_only: true });
+        }
+        return;
+    }
     if std::env::var("S0MA_SHARE_SYNC").is_ok_and(|value| matches!(value.trim(), "off" | "0" | "false" | "no")) {
         return;
     }
-    // Host mode: the shared folder is this computer's, with nothing to sync.
-    if crate::vm::machine::on_host() && crate::share::share_dir() == crate::share::receive_dir().display().to_string().trim_end_matches('/') {
-        return;
-    }
-    let root = crate::share::receive_dir();
-    let dir = crate::share::share_dir();
     if let Ok(mut status) = STATUS.lock() {
-        *status = Some(Status { root: root.clone(), dir: dir.clone(), problem: None });
+        *status = Some(Status { root: root.clone(), dir: dir.clone(), problem: None, local_only: false });
     }
     let _ = std::thread::Builder::new().name("share-sync".into()).spawn(move || {
         let mut state = load(&root);
@@ -1157,5 +1236,74 @@ mod tests {
         crate::projects::set_for_test(None, &data);
         crate::jobs::clear_for_test();
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn same_folder_handles_trailing_slashes_and_symlinks() {
+        let base = std::env::temp_dir().join(format!("s0ma-same-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real");
+        let link = base.join("link");
+        let other = base.join("other");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(same_folder(&real, Path::new(&format!("{}/", real.display()))));
+        #[cfg(unix)]
+        assert!(same_folder(&real, &link));
+        assert!(!same_folder(&real, &other));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn returning_from_host_mode_syncs_changes_quietly_without_false_conflicts() {
+        let _notes = NOTES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = crate::share::files::take_note();
+        let mut pair = Pair::new("sync-host-return");
+
+        // 1. VM mode: establish synced baseline and persist `.s0ma-sync.json`.
+        pair.here.put("notes.md", "v1\n");
+        pair.here.put("old.md", "gone soon\n");
+        pair.here.put("clash.md", "base\n");
+        pair.round();
+        save(Path::new(&pair.here.0), &pair.state);
+        let _ = crate::share::files::take_note();
+
+        // 2. Switch to host mode: sync is paused, host works directly in `here`.
+        mark_host_session(Path::new(&pair.here.0));
+        pair.state = load(Path::new(&pair.here.0));
+        assert!(pair.state.host_ran);
+        std::thread::sleep(Duration::from_millis(15));
+        pair.here.put("notes.md", "v2 from host\n");
+        pair.here.put("new_on_host.md", "created on host\n");
+        std::fs::remove_file(Path::new(&pair.here.0).join("old.md")).unwrap();
+        // Genuine conflict: edited on both sides while switched.
+        pair.here.put("clash.md", "host edit\n");
+        pair.there.put("clash.md", "vm edit\n");
+
+        // 3. Switch back to VM mode: first round reconciles cleanly.
+        pair.round();
+        assert!(!pair.state.host_ran, "cleared after catch-up round");
+        assert_eq!(pair.there.get("notes.md"), "v2 from host\n");
+        assert_eq!(pair.there.get("new_on_host.md"), "created on host\n");
+        assert!(!exists(&pair.there, "old.md"));
+        assert!(!exists(&pair.here, "notes (operator copy).md"), "no spurious conflict on host-only edit");
+        // Real conflict is still preserved and reported!
+        assert!(exists(&pair.here, "clash (operator copy).md"));
+        let note = crate::share::files::take_note().unwrap_or_default();
+        assert!(!note.contains("notes.md"), "no fake operator diff for host catch-up: {note}");
+        assert!(!note.contains("new_on_host.md"), "no fake operator create for host catch-up: {note}");
+        assert!(!note.contains("old.md"), "no fake operator delete for host catch-up: {note}");
+        assert!(note.contains("clash.md"), "real conflict still reported: {note}");
+
+        // 4. Subsequent VM rounds report real operator edits normally again.
+        std::thread::sleep(Duration::from_millis(15));
+        pair.here.put("notes.md", "v3 from operator\n");
+        pair.round();
+        let note = crate::share::files::take_note().unwrap_or_default();
+        assert!(note.contains("notes.md"), "normal operator diffs resume: {note}");
     }
 }

@@ -69,13 +69,26 @@ message as a diff. A file in /share is already on his machine, so send_to_operat
 /// `path` as a path inside `dir`: `/share/notes/a.md`, `notes/a.md` and
 /// `./notes/a.md` are all `notes/a.md`. Nothing outside it, no `..`.
 pub fn relative(dir: &str, path: &str) -> Result<String, String> {
-    let path = path.trim();
+    let raw = path.trim();
+    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+        std::env::var("HOME")
+            .ok()
+            .filter(|home| !home.is_empty())
+            .map(|home| format!("{}/{}", home.trim_end_matches('/'), rest))
+            .unwrap_or_else(|| raw.to_string())
+    } else {
+        raw.to_string()
+    };
+    let path = expanded.as_str();
+    let dir_trimmed = dir.trim_end_matches('/');
     let inside_of = |root: &str| path.strip_prefix(root).filter(|rest| rest.is_empty() || rest.starts_with('/')).map(|rest| rest.trim_start_matches('/'));
     // `/share/…` is the folder by the tools' own name for it, wherever it is
     // (host mode keeps it in the operator's home).
-    let inside = inside_of(dir).or_else(|| (dir != crate::share::DEFAULT_SHARE_DIR).then(|| inside_of(crate::share::DEFAULT_SHARE_DIR)).flatten()).unwrap_or(path);
+    let inside = inside_of(dir_trimmed)
+        .or_else(|| (dir_trimmed != crate::share::DEFAULT_SHARE_DIR).then(|| inside_of(crate::share::DEFAULT_SHARE_DIR)).flatten())
+        .unwrap_or(path);
     if inside.starts_with('/') || inside.starts_with('~') {
-        return Err(format!("{path} is not in {dir}; give a path inside it"));
+        return Err(format!("{raw} is not in {dir}; give a path inside it"));
     }
     if inside.chars().any(char::is_control) {
         return Err("the path has a control character in it".into());
@@ -1122,5 +1135,17 @@ pub(crate) mod tests {
         // Past the end: nothing, and no panic.
         let past = tool("shared_read", json!({"path": "one-line.txt", "from_line": 5, "lines": 1}), &folder.0);
         assert_eq!(past["content"], "");
+    }
+
+    #[test]
+    fn relative_expands_tilde_for_host_share_paths() {
+        if let Ok(home) = std::env::var("HOME")
+            && !home.is_empty()
+        {
+            let dir = format!("{}/s0ma-share", home.trim_end_matches('/'));
+            assert_eq!(relative(&dir, "~/s0ma-share/notes/a.md").unwrap(), "notes/a.md");
+            assert_eq!(relative(&dir, "/share/notes/a.md").unwrap(), "notes/a.md");
+            assert!(relative(&dir, "~/other/a.md").is_err());
+        }
     }
 }

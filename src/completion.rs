@@ -54,7 +54,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("/kill", "stop the running tool call, or a subagent (list, all, subagents, <slot>)", &["list", "all", "subagents"], true),
     cmd("/loop", "autonomous looping mode", &["on", "off", "status"], true),
     cmd("/loops", "list open loops", &["open", "done", "dropped", "all"], true),
-    cmd("/machine", "where the agent works: vm (its own) or host (this computer), from the next start", &["status", "host", "vm"], true),
+    cmd("/machine", "where the agent works: vm (its own) or host (this computer), from the next start", &["status", "host", "vm", "toggle"], true),
     cmd("/mcp", "MCP servers: status, tools, reload", &["status", "tools", "reload"], true),
     cmd("/mode", "reasoning profile; /mode workers <level> for subagents", &["auto", "instruct", "low", "medium", "xhigh", "workers"], true),
     cmd("/model", "the model server: /model server <url>, name <name>, type local|hosted, context <tokens>, key clear (set the key in the overview, Alt+O)", &["status", "server", "name", "type", "context", "key"], true),

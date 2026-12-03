@@ -1152,10 +1152,31 @@ fn recovery_key(editor: &mut Editor, tab: &mut Open, key: &KeyEvent) -> Outcome 
         KeyCode::Enter => {
             if let Some(recovery) = found.get(editor.selected_recovery).cloned() {
                 found.remove(editor.selected_recovery);
-                let mut doc = Doc::new(&recovery.dir, &recovery.path, &recovery.base, recovery.stamp.clone());
+                // If we switched between VM (`/share`) and host (`~/s0ma-share`),
+                // remap the recovery onto the active machine's shared folder and
+                // drop the old machine's stamp so Save 3-way merges cleanly.
+                let current_share = crate::share::share_dir();
+                let remapped = !crate::share::sync::same_folder(
+                    std::path::Path::new(&recovery.dir),
+                    std::path::Path::new(&current_share),
+                ) && (recovery.dir == crate::share::DEFAULT_SHARE_DIR
+                    || crate::share::sync::same_folder(
+                        std::path::Path::new(&recovery.dir),
+                        &crate::share::receive_dir(),
+                    ));
+                let (dir, stamp) = if remapped {
+                    drop_recovery(&recovery.dir, &recovery.path);
+                    (current_share, None)
+                } else {
+                    (recovery.dir.clone(), recovery.stamp.clone())
+                };
+                let mut doc = Doc::new(&dir, &recovery.path, &recovery.base, stamp);
                 let theirs = vec![false; crate::editor::split_lines(&recovery.text).len()];
                 doc.buffer.replace_all(&recovery.text, theirs);
                 doc.edited();
+                if remapped {
+                    write_recovery(&doc);
+                }
                 editor.docs.push(doc);
                 editor.current = editor.docs.len() - 1;
                 tab.tell("restored · Save merges it with any change made since");
@@ -1343,7 +1364,12 @@ fn bar_row(doc: &Doc, bar: &Bar, width: usize) -> (Line, usize) {
 fn preview_rows(doc: &mut Doc, width: usize, rows: usize, fraction: Option<f64>) -> Vec<Line> {
     let width = width.max(10);
     if doc.rendered.as_ref().is_none_or(|(revision, at, _)| *revision != doc.buffer.revision || *at != width) {
-        let rendered = crate::markdown::render_lines(&doc.buffer.text(), width);
+        let local_base = if doc.dir == crate::share::share_dir() || doc.dir == "/share" {
+            crate::share::receive_dir().join(&doc.path)
+        } else {
+            std::path::Path::new(&doc.dir).join(&doc.path)
+        };
+        let rendered = crate::markdown::render_lines_in(&doc.buffer.text(), width, local_base.parent());
         doc.rendered = Some((doc.buffer.revision, width, rendered));
     }
     let rendered = doc.rendered.as_ref().map(|(_, _, rows)| rows.as_slice()).unwrap_or_default();

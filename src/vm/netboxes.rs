@@ -571,7 +571,8 @@ pub fn open_script(spec: &Spec) -> String {
              case \"$(tmux display-message -p -t {pane} '#{{pane_current_command}}')\" in \
              bash|sh|dash|zsh|fish|sudo) \
                  dir=\"$(tmux display-message -p -t {pane} '#{{pane_current_path}}')\"; \
-                 tmux respawn-pane -k -t {pane} -c \"${{dir:-/workspace}}\" {shell} && \
+                 [ -n \"$dir\" ] && [ -d \"$dir\" ] || {{ dir=\"${{S0MA_WORKDIR:-}}\"; [ -n \"$dir\" ] && [ -d \"$dir\" ] || {{ [ -d /workspace ] && dir=/workspace || dir=\"$HOME\"; }}; }}; \
+                 tmux respawn-pane -k -t {pane} -c \"$dir\" {shell} && \
                  tmux clear-history -t {pane} && {version} && tmux set-option -t {session} @s0ma_user {user} >/dev/null ;; \
              esac; \
          fi",
@@ -597,7 +598,8 @@ pub fn upgrade_script(name: &str) -> String {
                 bash|sh|dash|zsh|fish) \
                     printf '%s' '{rc}' | base64 -d > \"$HOME/.s0ma-netbox-rc\"; \
                     dir=\"$(tmux display-message -p -t {pane} '#{{pane_current_path}}')\"; \
-                    tmux respawn-pane -k -t {pane} -c \"${{dir:-/workspace}}\" && tmux clear-history -t {pane} && \
+                    [ -n \"$dir\" ] && [ -d \"$dir\" ] || {{ dir=\"${{S0MA_WORKDIR:-}}\"; [ -n \"$dir\" ] && [ -d \"$dir\" ] || {{ [ -d /workspace ] && dir=/workspace || dir=\"$HOME\"; }}; }}; \
+                    tmux respawn-pane -k -t {pane} -c \"$dir\" && tmux clear-history -t {pane} && \
                     tmux set-option -t {session} @s0ma_netbox {VERSION} >/dev/null && \
                     tmux set-option -t {session} @s0ma_user \"$(id -un)\" >/dev/null ;; \
                 esac ;; \

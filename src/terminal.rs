@@ -1879,6 +1879,7 @@ fn draw_page_locked(stdout: &mut impl Write, state: &DisplayState, columns: u16,
     // waiting to wrap if the row is full.
     write!(stdout, "{}", page::region(bottom))?;
     queue!(stdout, MoveTo(0, page::top_rows()))?;
+    crate::image_render::flush_pending(stdout)?;
     write!(stdout, "{}", tail.join("\r\n"))?;
     Ok(renderer)
 }
@@ -2832,11 +2833,13 @@ fn write_rendered_locked(writer: &mut impl Write, state: &mut DisplayState, text
         // This path can also be used while raw mode is enabled after a tiny
         // resize, so CRLF normalization is required in both modes.
         let Some(transient) = state.transient.take() else {
+            crate::image_render::flush_pending(writer)?;
             return write_normalized(writer, text);
         };
         // Over the transient line, which comes back below when the text
         // ends a line (otherwise it would be in the way, and goes).
         write!(writer, "\r\x1b[2K")?;
+        crate::image_render::flush_pending(writer)?;
         write_normalized(writer, text)?;
         if text.ends_with('\n') {
             write!(writer, "{}", transient_line(state, &transient))?;
@@ -2850,6 +2853,7 @@ fn write_rendered_locked(writer: &mut impl Write, state: &mut DisplayState, text
     // conversation and the pane is never seen half drawn.
     let mut frame: Vec<u8> = Vec::with_capacity(text.len() + 1024);
     queue!(frame, BeginSynchronizedUpdate, Hide, RestorePosition)?;
+    crate::image_render::flush_pending(&mut frame)?;
     write_normalized(&mut frame, text)?;
     queue!(frame, SavePosition)?;
     render_input_locked(&mut frame, state)?;

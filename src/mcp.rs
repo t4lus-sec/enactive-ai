@@ -262,6 +262,26 @@ pub fn handles(name: &str) -> bool {
         || [SEARCH_TOOL, CALL_TOOL, RESOURCES_TOOL, RESOURCE_READ_TOOL].contains(&name)
 }
 
+/// True when an MCP tool call targets a server running on this computer
+/// (`location: "host"`, or `location: "vm"` while the harness is in host mode).
+/// Read-only discovery tools (`mcp_tool_search`, `mcp_resources`, `mcp_resource_read`)
+/// return `false`.
+pub fn targets_this_machine(name: &str, arguments: &str) -> bool {
+    let server = if name == CALL_TOOL {
+        serde_json::from_str::<Value>(arguments)
+            .ok()
+            .and_then(|v| v.get("server").and_then(Value::as_str).map(str::to_string))
+    } else if let Some(rest) = name.strip_prefix(PREFIX) {
+        rest.split_once("__").map(|(s, _)| s.to_string())
+    } else {
+        return false;
+    };
+    let Some(server) = server else { return false };
+    let Some(registry) = REGISTRY.get() else { return false };
+    let location = lock(&registry.state).servers.get(&server).and_then(|slot| slot.config.as_ref()).map(|c| c.location);
+    matches!(location, Some(Location::Host)) || (matches!(location, Some(Location::Vm)) && crate::vm::machine::on_host())
+}
+
 pub fn execute(call: &ToolCall, interrupt: &AtomicBool) -> Result<DesktopExecution, Box<dyn Error>> {
     let registry = REGISTRY.get().ok_or("MCP is not initialized")?;
     let arguments = parse_arguments(&call.function.arguments)?;
@@ -501,7 +521,7 @@ impl Registry {
     fn log_places(&self, server: &str, slot: &Slot) -> String {
         let host = self.log_path(server).display().to_string();
         match slot.config.as_ref().map(|c| &c.endpoint) {
-            Some(Endpoint::Vm { .. }) => format!("{host}; {}", guest::log_location(server)),
+            Some(Endpoint::Vm { .. }) if !crate::vm::machine::on_host() => format!("{host}; {}", guest::log_location(server)),
             _ => host,
         }
     }

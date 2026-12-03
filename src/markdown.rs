@@ -54,10 +54,18 @@ pub(crate) const FRAME_END: &str = "└─";
 const TABLE_OPEN: char = '\x02';
 const TABLE_CLOSE: char = '\x03';
 const TABLE_ROW: char = '\x1e';
+/// An image kept as written in a stream's output (`keeping_tables`):
+/// `IMAGE_OPEN`, alt text, `IMAGE_SEP`, source path/URL, `IMAGE_CLOSE`.
+/// Expanded at draw time in `lay_tables` for the drawing terminal's width
+/// and graphics capability.
+const IMAGE_OPEN: char = '\x04';
+const IMAGE_CLOSE: char = '\x05';
+const IMAGE_SEP: char = '\x1f';
 
 const MAX_MARKER: usize = 16;
 const MAX_LINK_TEXT: usize = 256;
 const MAX_LINK_URL: usize = 1024;
+const MAX_IMAGE_DATA_URL: usize = 256 * 1024;
 const RULE_WIDTH: usize = 40;
 /// A column is never narrower than this (or its content, if shorter).
 const MIN_COLUMN: usize = 5;
@@ -79,10 +87,12 @@ enum LineKind {
 
 enum Link {
     None,
-    Text(String),
+    /// Saw `!`, waiting to see whether `[` follows.
+    Bang,
+    Text { text: String, image: bool },
     /// Saw `]`, waiting to see whether `(` follows.
-    Bracket(String),
-    Url(String, String),
+    Bracket { text: String, image: bool },
+    Url { text: String, url: String, image: bool },
 }
 
 pub struct MarkdownStream {
@@ -109,17 +119,24 @@ pub struct MarkdownStream {
     delim: Option<(char, usize)>,
     prev: Option<char>,
     link: Link,
+    /// Something has already been written on the current output line.
+    line_dirty: bool,
+    /// Just emitted an inline image block ending in `\n`: absorb one immediate
+    /// newline (or separator space) from the source so no extra blank line appears.
+    after_block: bool,
 
     // Table buffering.
     table: Vec<String>,
     table_row: Option<String>,
 
-    /// Terminal columns tables must fit in; `None` lays them out at their
-    /// natural width.
+    /// Terminal columns tables and images must fit in; `None` lays them out
+    /// at their natural/default width.
     width: Option<usize>,
+    /// Optional base directory for resolving relative image paths.
+    base_dir: Option<std::path::PathBuf>,
     /// Whether anything has been output since the stream (re)started.
     emitted: bool,
-    /// Tables are handed out as written (`keeping_tables`).
+    /// Tables and images are handed out as written (`keeping_tables`).
     kept_tables: bool,
 }
 
@@ -158,27 +175,37 @@ impl MarkdownStream {
             delim: None,
             prev: None,
             link: Link::None,
+            line_dirty: false,
+            after_block: false,
             table: Vec::new(),
             table_row: None,
             width: None,
+            base_dir: None,
             emitted: false,
             kept_tables: false,
         }
     }
 
-    /// Tables are not laid out here: each is handed out as it was written,
-    /// marked off in the output, and `lay_tables` lays them out for the
-    /// width the text is drawn at, each time it is drawn (a transcript that
-    /// is drawn again when the terminal changes size). Survives `finish`.
+    /// Tables and images are not laid out here: each is handed out as it was
+    /// written, marked off in the output, and `lay_tables` lays them out for
+    /// the width and terminal capabilities where the text is drawn, each time
+    /// it is drawn (a transcript that is drawn again when the terminal changes
+    /// size or attaches from another terminal). Survives `finish`.
     pub fn keeping_tables(mut self) -> Self {
         self.kept_tables = true;
         self
     }
 
-    /// The terminal's width in columns, so tables can be laid out to fit.
-    /// Takes effect from the next table, and survives `finish`.
+    /// The terminal's width in columns, so tables and images can be laid out
+    /// to fit. Takes effect from the next table/image, and survives `finish`.
     pub fn set_width(&mut self, columns: Option<usize>) {
         self.width = columns.filter(|columns| *columns > 0);
+    }
+
+    /// Base directory used to resolve relative image paths in direct rendering.
+    /// Survives `finish`.
+    pub fn set_base_dir(&mut self, base_dir: Option<std::path::PathBuf>) {
+        self.base_dir = base_dir;
     }
 
     /// Feed a sanitized chunk; returns styled text ready to write (possibly
@@ -205,10 +232,11 @@ impl MarkdownStream {
         }
         self.flush_table();
         let out = self.take_output();
-        let (width, kept_tables) = (self.width, self.kept_tables);
+        let (width, kept_tables, base_dir) = (self.width, self.kept_tables, self.base_dir.take());
         *self = Self::with_mode(self.inline_only);
         self.width = width;
         self.kept_tables = kept_tables;
+        self.base_dir = base_dir;
         out
     }
 
@@ -238,6 +266,18 @@ impl MarkdownStream {
                 row.push(c);
             }
             return;
+        }
+
+        if self.after_block {
+            self.after_block = false;
+            if c == '\n' {
+                self.at_line_start = !self.inline_only;
+                self.line_kind = if self.fence.is_some() { LineKind::Code } else { LineKind::Body };
+                return;
+            }
+            if c == ' ' {
+                return;
+            }
         }
 
         if self.at_line_start {
@@ -424,6 +464,7 @@ impl MarkdownStream {
             self.current_style.clear();
             self.out.push('\n');
         }
+        self.line_dirty = false;
 
         self.line_kind = if self.fence.is_some() {
             LineKind::Code
@@ -486,48 +527,67 @@ impl MarkdownStream {
                 self.code = true;
                 self.prev = Some(c);
             }
-            '[' => self.link = Link::Text(String::new()),
+            '!' => self.link = Link::Bang,
+            '[' => self.link = Link::Text { text: String::new(), image: false },
             _ => self.emit_char(c),
         }
     }
 
-    /// Returns true if `c` was consumed by link capture.
+    /// Returns true if `c` was consumed by link/image capture.
     fn capture_link(&mut self, c: char) -> bool {
         match std::mem::replace(&mut self.link, Link::None) {
             Link::None => false,
-            Link::Text(mut text) => {
+            Link::Bang => {
+                if c == '[' {
+                    self.link = Link::Text { text: String::new(), image: true };
+                    true
+                } else {
+                    self.emit_char('!');
+                    false
+                }
+            }
+            Link::Text { mut text, image } => {
                 if c == ']' {
-                    self.link = Link::Bracket(text);
+                    self.link = Link::Bracket { text, image };
                 } else if text.len() >= MAX_LINK_TEXT || c == '[' {
-                    self.link = Link::Text(text);
+                    self.link = Link::Text { text, image };
                     self.abort_link();
                     self.inline(c);
                 } else {
                     text.push(c);
-                    self.link = Link::Text(text);
+                    self.link = Link::Text { text, image };
                 }
                 true
             }
-            Link::Bracket(text) => {
+            Link::Bracket { text, image } => {
                 if c == '(' {
-                    self.link = Link::Url(text, String::new());
+                    self.link = Link::Url { text, url: String::new(), image };
                 } else {
-                    self.link = Link::Bracket(text);
+                    self.link = Link::Bracket { text, image };
                     self.abort_link();
                     self.inline(c);
                 }
                 true
             }
-            Link::Url(text, mut url) => {
+            Link::Url { text, mut url, image } => {
+                let max_url = if image && url.starts_with("data:") {
+                    MAX_IMAGE_DATA_URL
+                } else {
+                    MAX_LINK_URL
+                };
                 if c == ')' {
-                    self.render_link(&text, &url);
-                } else if c == ' ' || url.len() >= MAX_LINK_URL {
-                    self.link = Link::Url(text, url);
+                    if image {
+                        self.render_image(&text, &url);
+                    } else {
+                        self.render_link(&text, &url);
+                    }
+                } else if url.len() >= max_url || (!image && c == ' ') {
+                    self.link = Link::Url { text, url, image };
                     self.abort_link();
                     self.inline(c);
                 } else {
                     url.push(c);
-                    self.link = Link::Url(text, url);
+                    self.link = Link::Url { text, url, image };
                 }
                 true
             }
@@ -544,13 +604,63 @@ impl MarkdownStream {
         self.prev = Some(')');
     }
 
-    /// The bracketed text turned out not to be a link; print it as it was.
+    fn render_image(&mut self, alt: &str, raw_url: &str) {
+        let (url, title) = parse_image_target(raw_url);
+        let caption = if !alt.trim().is_empty() {
+            alt.trim()
+        } else {
+            title.unwrap_or("")
+        };
+        if self.inline_only {
+            // Inside a table cell: stay on one line so table borders never break.
+            let badge = crate::image_render::fallback_badge(caption, url);
+            self.out.push_str(&badge);
+            self.current_style.clear();
+            self.line_dirty = true;
+            self.prev = Some(')');
+            return;
+        }
+        if self.line_dirty {
+            self.out.push_str(RESET);
+            self.out.push('\n');
+        }
+        if self.kept_tables {
+            self.out.push(IMAGE_OPEN);
+            self.out.push_str(caption);
+            self.out.push(IMAGE_SEP);
+            self.out.push_str(url);
+            self.out.push(IMAGE_CLOSE);
+            self.out.push('\n');
+        } else {
+            let block = crate::image_render::render_block(
+                caption,
+                url,
+                self.width,
+                self.base_dir.as_deref(),
+            );
+            self.out.push_str(&block);
+            self.out.push('\n');
+        }
+        self.current_style.clear();
+        self.line_dirty = false;
+        self.after_block = true;
+        self.prev = Some(')');
+    }
+
+    /// The bracketed text turned out not to be a link or image; print it as it was.
     fn abort_link(&mut self) {
         let raw = match std::mem::replace(&mut self.link, Link::None) {
             Link::None => return,
-            Link::Text(text) => format!("[{text}"),
-            Link::Bracket(text) => format!("[{text}]"),
-            Link::Url(text, url) => format!("[{text}]({url}"),
+            Link::Bang => "!".to_string(),
+            Link::Text { text, image } => {
+                if image { format!("![{text}") } else { format!("[{text}") }
+            }
+            Link::Bracket { text, image } => {
+                if image { format!("![{text}]") } else { format!("[{text}]") }
+            }
+            Link::Url { text, url, image } => {
+                if image { format!("![{text}]({url}") } else { format!("[{text}]({url}") }
+            }
         };
         self.emit_str(&raw);
     }
@@ -638,6 +748,7 @@ impl MarkdownStream {
             self.out.push_str(&lines.join(&TABLE_ROW.to_string()));
             self.out.push(TABLE_CLOSE);
             self.current_style.clear();
+            self.line_dirty = false;
             return;
         }
         match lay_table(&lines, self.width) {
@@ -658,6 +769,7 @@ impl MarkdownStream {
             }
         }
         self.current_style.clear();
+        self.line_dirty = false;
     }
 
     // ------------------------------------------------------------------
@@ -698,6 +810,7 @@ impl MarkdownStream {
             self.current_style = style;
         }
         self.out.push(c);
+        self.line_dirty = true;
         self.prev = Some(c);
     }
 
@@ -713,6 +826,9 @@ impl MarkdownStream {
         let style = format!("\x1b[0;{sgr}m");
         self.out.push_str(&style);
         self.out.push_str(s);
+        if !s.is_empty() {
+            self.line_dirty = true;
+        }
         self.current_style = style;
     }
 }
@@ -829,32 +945,101 @@ fn lay_table(lines: &[String], width: Option<usize>) -> Option<String> {
     Some(out)
 }
 
-/// `text` (a stream's output, its tables kept: `MarkdownStream::keeping_tables`)
-/// with each table laid out to fit `width` columns. Whoever draws the text
-/// calls this each time it is drawn, so a table always fits the width it is
-/// shown at.
+/// `text` (a stream's output, its tables and images kept:
+/// `MarkdownStream::keeping_tables`) with each table and inline image laid
+/// out to fit `width` columns. Whoever draws the text calls this each time it
+/// is drawn, so tables and images always fit the width and terminal
+/// capabilities where they are shown.
 pub fn lay_tables(text: &str, width: Option<usize>) -> std::borrow::Cow<'_, str> {
-    if !text.contains(TABLE_OPEN) {
+    if !text.contains(TABLE_OPEN) && !text.contains(IMAGE_OPEN) {
         return std::borrow::Cow::Borrowed(text);
     }
+    let width = width.filter(|width| *width > 0);
     let mut out = String::with_capacity(text.len() * 2);
     let mut rest = text;
-    while let Some(start) = rest.find(TABLE_OPEN) {
+    while let Some((start, kind)) = next_kept_marker(rest) {
         out.push_str(&rest[..start]);
-        let after = &rest[start + TABLE_OPEN.len_utf8()..];
-        let (table, tail) = match after.find(TABLE_CLOSE) {
-            Some(end) => (&after[..end], &after[end + TABLE_CLOSE.len_utf8()..]),
-            None => (after, ""),
-        };
-        let lines: Vec<String> = table.split(TABLE_ROW).map(str::to_string).collect();
-        match lay_table(&lines, width.filter(|width| *width > 0)) {
-            Some(table) => out.push_str(&table),
-            None => out.push_str(&lines.join("\n")),
+        match kind {
+            TABLE_OPEN => {
+                let after = &rest[start + TABLE_OPEN.len_utf8()..];
+                let (table, tail) = match after.find(TABLE_CLOSE) {
+                    Some(end) => (&after[..end], &after[end + TABLE_CLOSE.len_utf8()..]),
+                    None => (after, ""),
+                };
+                let lines: Vec<String> = table.split(TABLE_ROW).map(str::to_string).collect();
+                match lay_table(&lines, width) {
+                    Some(table) => out.push_str(&table),
+                    None => out.push_str(&lines.join("\n")),
+                }
+                rest = tail;
+            }
+            IMAGE_OPEN => {
+                let after = &rest[start + IMAGE_OPEN.len_utf8()..];
+                let (payload, tail) = match after.find(IMAGE_CLOSE) {
+                    Some(end) => (&after[..end], &after[end + IMAGE_CLOSE.len_utf8()..]),
+                    None => (after, ""),
+                };
+                let (alt, url) = payload.split_once(IMAGE_SEP).unwrap_or(("", payload));
+                out.push_str(&crate::image_render::render_block(alt, url, width, None));
+                rest = tail;
+            }
+            _ => unreachable!(),
         }
-        rest = tail;
     }
     out.push_str(rest);
     std::borrow::Cow::Owned(out)
+}
+
+fn next_kept_marker(text: &str) -> Option<(usize, char)> {
+    match (text.find(TABLE_OPEN), text.find(IMAGE_OPEN)) {
+        (Some(t), Some(i)) => {
+            if t < i {
+                Some((t, TABLE_OPEN))
+            } else {
+                Some((i, IMAGE_OPEN))
+            }
+        }
+        (Some(t), None) => Some((t, TABLE_OPEN)),
+        (None, Some(i)) => Some((i, IMAGE_OPEN)),
+        (None, None) => None,
+    }
+}
+
+/// Split a markdown image destination `(<path> "title")` or `(path "title")`
+/// into `(destination, optional_title)`.
+fn parse_image_target(raw: &str) -> (&str, Option<&str>) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('<')
+        && let Some(end) = rest.find('>')
+    {
+        let dest = rest[..end].trim();
+        let after = rest[end + 1..].trim();
+        let title = strip_quotes(after);
+        return (dest, title);
+    }
+    for quote in ['"', '\''] {
+        if let Some(stripped) = trimmed.strip_suffix(quote)
+            && let Some(open) = stripped.rfind(quote)
+            && open > 0
+            && stripped[..open].ends_with(char::is_whitespace)
+        {
+            let dest = stripped[..open].trim_end();
+            let title = &stripped[open + 1..];
+            if !dest.is_empty() {
+                return (dest, (!title.is_empty()).then_some(title));
+            }
+        }
+    }
+    (trimmed, None)
+}
+
+fn strip_quotes(text: &str) -> Option<&str> {
+    for quote in ['"', '\''] {
+        if let Some(inner) = text.strip_prefix(quote).and_then(|s| s.strip_suffix(quote)) {
+            return (!inner.is_empty()).then_some(inner);
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -1056,8 +1241,15 @@ fn records(rendered: &[Vec<String>], header_rows: usize, limit: usize) -> String
 /// that shows one: the projects tab's write-ups and reports. `text` is made
 /// safe here.
 pub fn render_lines(text: &str, width: usize) -> Vec<String> {
+    render_lines_in(text, width, None)
+}
+
+/// Same as [`render_lines`], resolving relative markdown image paths against
+/// `base_dir` (e.g. the folder holding the markdown file being previewed).
+pub fn render_lines_in(text: &str, width: usize, base_dir: Option<&std::path::Path>) -> Vec<String> {
     let mut stream = MarkdownStream::new();
     stream.set_width(Some(width));
+    stream.set_base_dir(base_dir.map(std::path::Path::to_path_buf));
     let mut out = stream.push(&crate::terminal::safe_text(text));
     out.push_str(&stream.finish());
     let mut lines = Vec::new();
@@ -1456,10 +1648,71 @@ mod tests {
             assert!(raw.contains(&format!("{FRAME_SGR}{FRAME_END}")), "{raw:?}");
         }
     }
+
+    fn tiny_png_data_uri(w: u32, h: u32) -> String {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let mut img = image::RgbaImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                img.put_pixel(x, y, image::Rgba([(x * 20) as u8, (y * 30) as u8, 180, 255]));
+            }
+        }
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        format!("data:image/png;base64,{}", STANDARD.encode(buf.into_inner()))
+    }
+
+    #[test]
+    fn markdown_images_stream_cleanly_in_direct_and_kept_modes() {
+        let uri = tiny_png_data_uri(8, 6);
+        let markdown = format!("Before.\n![demo]({uri})\n# Heading\n");
+        for chunk in [1, 5, usize::MAX] {
+            let mut kept = MarkdownStream::new().keeping_tables();
+            let mut direct = MarkdownStream::new();
+            direct.set_width(Some(60));
+            let (mut held, mut laid) = (String::new(), String::new());
+            let chars: Vec<char> = markdown.chars().collect();
+            for piece in chars.chunks(chunk.min(chars.len())) {
+                let piece: String = piece.iter().collect();
+                held.push_str(&kept.push(&piece));
+                laid.push_str(&direct.push(&piece));
+            }
+            held.push_str(&kept.finish());
+            laid.push_str(&direct.finish());
+            assert!(held.contains(IMAGE_OPEN) && held.contains(IMAGE_CLOSE), "{held:?}");
+            let expanded = strip(&lay_tables(&held, Some(60)));
+            let direct_plain = strip(&laid);
+            assert_eq!(expanded, direct_plain);
+            assert!(expanded.contains("[image] demo · 8×6"), "{expanded:?}");
+            assert!(expanded.contains('▀'), "{expanded:?}");
+            assert!(expanded.ends_with("Heading\n"), "{expanded:?}");
+        }
+    }
+
+    #[test]
+    fn exclamation_marks_and_escaped_images_stay_literal() {
+        for chunk in [1, usize::MAX] {
+            let (_, text) = render("Hi! **bold** and !**also** and \\![alt](x.png) and \\!\\[alt](x.png) and ![open\n", chunk);
+            assert_eq!(text, "Hi! bold and !also and !alt (x.png) and ![alt](x.png) and ![open\n");
+        }
+    }
+
+    #[test]
+    fn image_inside_table_cell_stays_inline() {
+        let uri = tiny_png_data_uri(8, 8);
+        let md = format!("| Col |\n|---|\n| ![pic]({uri}) |\n");
+        let (_, plain) = render(&md, 7);
+        let rows: Vec<&str> = plain.lines().filter(|l| !l.is_empty()).collect();
+        assert!(rows.first().unwrap().starts_with('┌'), "{rows:?}");
+        assert!(rows.last().unwrap().starts_with('└'), "{rows:?}");
+        assert!(plain.contains("[image: pic]"), "{plain:?}");
+        assert!(!plain.contains("base64,"), "data URI must not dump raw base64 into table cell: {plain:?}");
+        assert!(!plain.contains('▀'), "table cell image must stay single-line: {plain:?}");
+    }
 }
 #[cfg(test)]
 mod block_tests {
-    use super::{render_lines, strip_styles};
+    use super::{render_lines, render_lines_in, strip_styles};
 
     fn plain(text: &str, width: usize) -> Vec<String> {
         render_lines(text, width).iter().map(|line| strip_styles(line)).collect()
@@ -1482,5 +1735,24 @@ mod block_tests {
         let quote: Vec<&String> = lines.iter().filter(|line| line.starts_with('│')).collect();
         assert!(quote.len() >= 2 && quote.iter().all(|line| line.starts_with("│ ")), "{lines:?}");
         assert!(lines.iter().all(|line| unicode_width::UnicodeWidthStr::width(line.as_str()) <= 24), "{lines:?}");
+    }
+
+    #[test]
+    fn render_lines_in_resolves_relative_local_png() {
+        let dir = std::env::temp_dir().join(format!("s0ma-md-img-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let img_path = dir.join("shot.png");
+        let mut img = image::RgbaImage::new(10, 8);
+        for p in img.pixels_mut() {
+            *p = image::Rgba([80, 160, 240, 255]);
+        }
+        img.save(&img_path).unwrap();
+
+        let rendered = render_lines_in("Look:\n![local](./shot.png \"title\")\nDone.\n", 36, Some(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stripped: Vec<String> = rendered.iter().map(|l| strip_styles(l)).collect();
+        assert!(stripped.iter().any(|l| l.contains("[image] local · 10×8")), "{stripped:?}");
+        assert!(stripped.iter().any(|l| l.contains('▀')), "{stripped:?}");
+        assert!(stripped.iter().all(|l| unicode_width::UnicodeWidthStr::width(l.as_str()) <= 36), "{stripped:?}");
     }
 }

@@ -219,7 +219,11 @@ fn carried(key: &str) -> bool {
 /// The primary's: written as it starts (only its user may read it: it can
 /// hold a key).
 pub fn record_environment(data_dir: &Path) {
-    let values: std::collections::BTreeMap<String, String> = std::env::vars().filter(|(key, _)| carried(key)).collect();
+    let mut values: std::collections::BTreeMap<String, String> = std::env::vars().filter(|(key, _)| carried(key)).collect();
+    // Always record the running primary's active machine mode so terminals
+    // attaching later match this run even if `/machine` changed `data/machine.json`
+    // for the next restart.
+    values.insert("S0MA_MACHINE".into(), if crate::vm::machine::on_host() { "host" } else { "vm" }.into());
     let Ok(text) = serde_json::to_string_pretty(&values) else { return };
     let path = data_dir.join(ENVIRONMENT);
     let aside = data_dir.join(format!(".{ENVIRONMENT}.tmp"));

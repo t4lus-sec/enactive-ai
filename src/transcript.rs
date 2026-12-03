@@ -71,6 +71,7 @@ const FAILED_MARK: &str = "\x1b[91m";
 /// the tab bar's `[!] approve`; its heading; the command in it; the rest.
 const ASK_MARK: &str = "\x1b[1;38;2;64;224;208m";
 const ASK_HEAD: &str = "\x1b[1;37m";
+const ASK_WARN: &str = "\x1b[1;91m";
 const ASK_CODE: &str = "\x1b[36m";
 const ASK_QUIET: &str = "\x1b[90m";
 /// A tool call the operator stopped.
@@ -954,6 +955,8 @@ impl Renderer {
                 self.wrap.indent = hang;
                 if at == 0 {
                     self.wrap.push(&format!("{ASK_HEAD}{line}{RESET}\r\n"), out.columns, out.text);
+                } else if line.starts_with("WARNING:") {
+                    self.wrap.push(&format!("{ASK_WARN}{line}{RESET}\r\n"), out.columns, out.text);
                 } else if let Some(code) = line.strip_prefix("  ") {
                     self.wrap.indent = hang + 2;
                     self.wrap.push(&format!("{ASK_CODE}{code}{RESET}\r\n"), out.columns, out.text);

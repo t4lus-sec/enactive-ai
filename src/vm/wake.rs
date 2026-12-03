@@ -1392,7 +1392,8 @@ pub fn init(data_dir: &Path) -> bool {
     if off {
         return false;
     }
-    let _ = QUEUE.set(Mutex::new(Queue::load(Some(data_dir.join("vm_wake_queue.json")))));
+    let queue_file = if crate::vm::machine::on_host() { "host_wake_queue.json" } else { "vm_wake_queue.json" };
+    let _ = QUEUE.set(Mutex::new(Queue::load(Some(data_dir.join(queue_file)))));
     true
 }
 
@@ -2374,7 +2375,11 @@ pub fn spawn(wake: Arc<AtomicBool>) -> std::io::Result<()> {
     if !enabled() {
         return Ok(());
     }
-    let source = DoorbellSource::from_setting(std::env::var("S0MA_VM_WAKE_DOORBELL").ok().as_deref());
+    let source = if crate::vm::machine::on_host() {
+        DoorbellSource::Off
+    } else {
+        DoorbellSource::from_setting(std::env::var("S0MA_VM_WAKE_DOORBELL").ok().as_deref())
+    };
     thread::Builder::new().name("vm-wake".to_string()).spawn(move || {
         let timing = Timing::default();
         let mut doorbell = Doorbell::new(source, crate::vm::domain_xml, &timing);
@@ -2606,7 +2611,8 @@ fn start_watch_with(
 /// the job is done.
 const BACKGROUND: &str = r#"d="$HOME/.s0ma-bg"
 n=@NAME@
-cd /workspace 2>/dev/null || true
+wd="${S0MA_WORKDIR:-}"; [ -n "$wd" ] && [ -d "$wd" ] || { [ -d /workspace ] && wd=/workspace || wd="$HOME"; }
+cd "$wd" 2>/dev/null || true
 echo $$ > "$d/$n.pid"
 bash "$d/$n.sh" < /dev/null 2>&1 | tee "$d/$n.log"
 code=${PIPESTATUS[0]}

@@ -1448,6 +1448,7 @@ impl App {
             model: crate::model_config::shown(),
             machine_host: crate::vm::machine::on_host(),
             machine_next: crate::vm::machine::pending(),
+            machine_from_env: crate::vm::machine::from_env(),
         }
     }
 
