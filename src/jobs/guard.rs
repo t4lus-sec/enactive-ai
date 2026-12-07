@@ -61,14 +61,19 @@ impl Target {
 
 /// Check whether `texts` (e.g. a tool name + arguments, or a tool output)
 /// contains any blocked job name in any form, or any path/file reference to a
-/// blocked project or board belonging to a paused/closed job.
+/// blocked project, board, or MoR domain belonging to a paused/closed job.
 pub fn blocks_any(
     texts: &[&str],
     blocked_jobs: &[String],
     blocked_projects: &[String],
     blocked_boards: &[String],
+    blocked_mor_domains: &[String],
 ) -> bool {
-    if blocked_jobs.is_empty() && blocked_projects.is_empty() && blocked_boards.is_empty() {
+    if blocked_jobs.is_empty()
+        && blocked_projects.is_empty()
+        && blocked_boards.is_empty()
+        && blocked_mor_domains.is_empty()
+    {
         return false;
     }
     let job_targets: Vec<Target> = blocked_jobs
@@ -83,7 +88,15 @@ pub fn blocks_any(
         .iter()
         .filter_map(|name| Target::new(name))
         .collect();
-    if job_targets.is_empty() && project_targets.is_empty() && board_targets.is_empty() {
+    let mor_targets: Vec<Target> = blocked_mor_domains
+        .iter()
+        .filter_map(|name| Target::new(name))
+        .collect();
+    if job_targets.is_empty()
+        && project_targets.is_empty()
+        && board_targets.is_empty()
+        && mor_targets.is_empty()
+    {
         return false;
     }
 
@@ -97,6 +110,9 @@ pub fn blocks_any(
                 return true;
             }
             if matches_any_project_or_board(candidate, &project_targets, &board_targets) {
+                return true;
+            }
+            if matches_any_mor_domain(candidate, &mor_targets) {
                 return true;
             }
         }
@@ -500,6 +516,46 @@ fn matches_any_project_or_board(candidate: &str, projects: &[Target], boards: &[
             }
         }
         if mentions_share && contains_bounded(&norm, &board.norm) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Match path, share, or MoR tool references to a MoR domain owned by a paused
+/// or closed job.
+fn matches_any_mor_domain(candidate: &str, domains: &[Target]) -> bool {
+    if domains.is_empty() {
+        return false;
+    }
+    let norm = normalize_text(candidate).replace('\\', "/");
+    let spaced = collapse_separators(&norm);
+    let mentions_mor_or_share = norm.contains("/share")
+        || norm.contains("s0ma-share")
+        || norm.contains("s0ma_share")
+        || contains_bounded(&norm, "rag")
+        || contains_bounded(&norm, "mor")
+        || norm.contains("mor_");
+
+    for dom in domains {
+        if dom.norm.is_empty() {
+            continue;
+        }
+        let rag_path = format!("rag/{}", dom.norm);
+        let mor_path = format!("mor/{}", dom.norm);
+        if contains_path_prefix(&norm, &rag_path) || contains_path_prefix(&norm, &mor_path) {
+            return true;
+        }
+        if !dom.short {
+            let dir_seg = format!("{}/", dom.norm);
+            if contains_dir_segment(&norm, &dir_seg) {
+                return true;
+            }
+        }
+        if mentions_mor_or_share
+            && (contains_bounded(&norm, &dom.norm)
+                || (!dom.spaced.is_empty() && contains_spaced_phrase(&spaced, &dom.spaced)))
+        {
             return true;
         }
     }
@@ -986,7 +1042,7 @@ mod tests {
 
         for variant in variants {
             assert!(
-                blocks_any(&[variant], &jobs, &none, &none),
+                blocks_any(&[variant], &jobs, &none, &none, &none),
                 "expected blocked for variant: {variant:?}"
             );
         }
@@ -1006,7 +1062,7 @@ mod tests {
             "echo YWI= | base64 -d",
         ] {
             assert!(
-                blocks_any(&[hit], &jobs, &none, &none),
+                blocks_any(&[hit], &jobs, &none, &none, &none),
                 "expected hit: {hit:?}"
             );
         }
@@ -1019,7 +1075,7 @@ mod tests {
             "abs(x) + fabs(y)",
         ] {
             assert!(
-                !blocks_any(&[benign], &jobs, &none, &none),
+                !blocks_any(&[benign], &jobs, &none, &none, &none),
                 "false positive on: {benign:?}"
             );
         }
@@ -1030,6 +1086,7 @@ mod tests {
         let jobs = vec!["alpha".to_string()];
         let projects = vec!["billing".to_string()];
         let boards = vec!["invoice-audit".to_string()];
+        let mor = vec!["proj-billing".to_string()];
 
         for hit in [
             "cat /share/projects/billing/index.md",
@@ -1040,10 +1097,12 @@ mod tests {
             "cat /share/boards/invoice-audit.md",
             "cat invoice-audit.board",
             "projects/%62%69%6c%6c%69%6e%67/index.md",
+            "cat /share/rag/proj-billing/notes.md",
+            r#"{"domain":"proj-billing","query":"test"} mor_search"#,
         ] {
             assert!(
-                blocks_any(&[hit], &jobs, &projects, &boards),
-                "expected blocked project/board path: {hit:?}"
+                blocks_any(&[hit], &jobs, &projects, &boards, &mor),
+                "expected blocked project/board/mor path: {hit:?}"
             );
         }
 
@@ -1053,7 +1112,7 @@ mod tests {
             "ls /tmp/ordinary",
         ] {
             assert!(
-                !blocks_any(&[benign], &jobs, &projects, &boards),
+                !blocks_any(&[benign], &jobs, &projects, &boards, &mor),
                 "false positive on benign text: {benign:?}"
             );
         }

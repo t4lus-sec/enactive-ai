@@ -295,6 +295,9 @@ pub fn is_blocked_share_path(rel_in_share: &str) -> bool {
             return true;
         }
     }
+    if p.starts_with("rag/") && crate::mor::is_blocked_rag_share_path(p) {
+        return true;
+    }
     false
 }
 

@@ -320,6 +320,7 @@ pub fn rename(rel_path: &str, new_name: &str) -> Result<String, String> {
     std::fs::rename(&from, &to).map_err(|e| e.to_string())?;
     if was_top_project {
         crate::jobs::rename_project(rel_path, &name);
+        crate::mor::rename_project(rel_path, &name);
     }
     carry_archived(&from, &to);
     super::scan();

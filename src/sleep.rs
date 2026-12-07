@@ -107,6 +107,8 @@ pub struct DeepSleepResult {
     pub job_episode_ids: Vec<String>,
     /// Highest event ID consolidated across either track this pass.
     pub through_event_id: u64,
+    /// Compact summary of MoR sleep-sorting results (counts only, never blocked names).
+    pub mor_sort_summary: Option<String>,
 }
 
 pub struct SleepStateStore {
@@ -627,6 +629,7 @@ pub fn run_cycle(
         let mut base_cp: Option<MemoryCheckpoint> = None;
         let mut base_projections: Option<ContextProjections> = None;
         let mut base_episode_ids: Vec<String> = Vec::new();
+        let mut mor_sort_summary: Option<String> = None;
         let mut max_through = 0u64;
 
         if let Some(base_input) = &plan.base {
@@ -653,6 +656,7 @@ pub fn run_cycle(
                 base_cp = base_res.checkpoint;
                 base_projections = Some(base_res.projections);
                 base_episode_ids = base_res.episode_ids;
+                mor_sort_summary = base_res.mor_sort_summary;
             }
         }
 
@@ -695,6 +699,7 @@ pub fn run_cycle(
             episode_ids: base_episode_ids,
             job_episode_ids,
             through_event_id: max_through,
+            mor_sort_summary,
         })
     })();
     sleep_status!(
@@ -776,6 +781,7 @@ pub fn consolidate(
         checkpoint: Some(checkpoint),
         job_checkpoint: None,
         projections,
+        mor_sort_summary: None,
     })
 }
 

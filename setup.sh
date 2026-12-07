@@ -114,6 +114,60 @@ install_kitty() {
   return 1
 }
 
+configure_kitty_theme() {
+  local kitty_dir="${XDG_CONFIG_HOME:-$HOME/.config}/kitty"
+  local theme_file="$kitty_dir/breath.conf"
+  local kitty_conf="$kitty_dir/kitty.conf"
+
+  mkdir -p "$kitty_dir"
+  cat > "$theme_file" <<'EOF'
+# Ubuntu Ptyxis "Breath" (Dark) color palette
+background            #080D14
+foreground            #17A88B
+cursor                #17A88B
+cursor_text_color     #080D14
+selection_background  #17A88B
+selection_foreground  #080D14
+url_color             #1D99F3
+
+wayland_titlebar_color  background
+active_tab_foreground   #FCFCFC
+active_tab_background   #1E2229
+inactive_tab_foreground #7F8C8D
+inactive_tab_background #080D14
+
+color0  #1E2229
+color1  #ED1515
+color2  #44853A
+color3  #F67400
+color4  #1D99F3
+color5  #9B59B6
+color6  #1ABC9C
+color7  #FCFCFC
+color8  #7F8C8D
+color9  #C0392B
+color10 #55A649
+color11 #FDBC4B
+color12 #3DAEE9
+color13 #8E44AD
+color14 #16A085
+color15 #FFFFFF
+EOF
+
+  if [[ ! -f "$kitty_conf" ]]; then
+    cat > "$kitty_conf" <<'EOF'
+# Added by enactive-ai setup.sh
+include breath.conf
+EOF
+    log "configured Kitty with Ubuntu Breath (Dark) theme ($kitty_conf)"
+  elif ! grep -Eq '^[[:space:]]*(background|include)[[:space:]]' "$kitty_conf"; then
+    printf '\n# Added by enactive-ai setup.sh\ninclude breath.conf\n' >> "$kitty_conf"
+    log "added Ubuntu Breath (Dark) theme to $kitty_conf"
+  else
+    log "wrote $theme_file (kept existing colors in $kitty_conf)"
+  fi
+}
+
 ensure_rust() {
   if command -v cargo >/dev/null 2>&1; then
     return 0
@@ -243,6 +297,7 @@ EOF
 }
 
 install_kitty || true
+configure_kitty_theme
 build_harness
 ensure_runtime_files
 install_launcher

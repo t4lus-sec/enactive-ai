@@ -72,6 +72,8 @@ enum Row {
     /// The audit policy new projects start with (`/audit policy`).
     AuditPolicy,
     Jobs,
+    /// MoR (Mixture of RAG) active domains & pending status (`/mor`).
+    Mor,
     /// Where the agent's commands run: in shells he sees, or outside them.
     Shells,
     /// What runs on the agent's machine without a turn: watches, background
@@ -162,7 +164,7 @@ fn watches_detail(watches: &crate::overview::Watches) -> String {
 }
 
 fn rows(snapshot: &Snapshot) -> Vec<Row> {
-    let mut rows = vec![Row::Reasoning, Row::WorkerReasoning, Row::Loop, Row::Approval, Row::Voice, Row::Vm, Row::Machine, Row::Sleep, Row::Tz, Row::Context, Row::Goal, Row::AuditPolicy, Row::Jobs, Row::Shells, Row::Watches];
+    let mut rows = vec![Row::Reasoning, Row::WorkerReasoning, Row::Loop, Row::Approval, Row::Voice, Row::Vm, Row::Machine, Row::Sleep, Row::Tz, Row::Context, Row::Goal, Row::AuditPolicy, Row::Jobs, Row::Mor, Row::Shells, Row::Watches];
     rows.extend([Row::ModelServer, Row::ModelName, Row::ModelKey, Row::ModelType, Row::ModelWindow, Row::Embeddings]);
     rows.extend(snapshot.mcp.iter().map(|server| Row::Server(server.name.clone())));
     rows.push(Row::McpConfig);
@@ -389,6 +391,22 @@ pub(super) fn body(tab: &mut Open, width: usize, rows_left: usize) -> (Vec<Line>
                 "←→ change".into(),
             ),
             Row::Jobs => ("jobs".into(), vec![(Style::Plain, first_line(&crate::overview::bare(&snapshot.jobs)))], String::new()),
+            Row::Mor => (
+                "mor (rag)".into(),
+                vec![(
+                    if snapshot.mor_line.contains("pending") || snapshot.mor_line.contains("staged") {
+                        Style::Warn
+                    } else {
+                        Style::Plain
+                    },
+                    if snapshot.mor_line.is_empty() {
+                        "s0ma core".into()
+                    } else {
+                        snapshot.mor_line.clone()
+                    },
+                )],
+                "i ingest all".into(),
+            ),
             Row::Shells => (
                 "commands".into(),
                 if snapshot.in_shells {
@@ -526,6 +544,13 @@ pub(super) fn body(tab: &mut Open, width: usize, rows_left: usize) -> (Vec<Line>
             _ => "Tokens in s0ma's context now, of the model's window.".into(),
         },
         Some(Row::Jobs) => format!("{}\n/job start|pause|resume|close <name> manages them.", crate::overview::bare(&snapshot.jobs)),
+        Some(Row::Mor) => {
+            if snapshot.mor_detail.is_empty() {
+                "MoR (Mixture of RAG): /mor manages domains (s0ma + up to 4 active), sources, ingestion, and backfill.".into()
+            } else {
+                format!("{}\n/mor on|off|ingest|sources|rebuild|approve-sleep|backfill manages domains.", snapshot.mor_detail)
+            }
+        }
         Some(Row::Shells) if snapshot.in_shells => "Every command s0ma and its subagents run with vm_exec is typed into a shell you see (Alt+Shift+1…); \
             when none can take it, it is refused, not run elsewhere. Board goal tests run outside a shell, and are shown on the page as they start and end.".into(),
         Some(Row::Shells) => "S0MA_VM_EXEC_IN_NETBOX=off is set: vm_exec runs commands through the guest runner, in no shell. \
@@ -758,6 +783,7 @@ pub(super) fn key(tab: &mut Open, key: &KeyEvent) -> Outcome {
             tab.overview.draft = None;
             tab.note("your edit is dropped · mcp.json is as it was", false);
         }
+        KeyCode::Char('i') if row == Some(Row::Mor) => send(tab, "/mor ingest --all".into()),
         KeyCode::Enter => {
             if let Some(Row::Server(name)) = row {
                 send(tab, format!("/mcp reload {name}"));
@@ -1046,8 +1072,8 @@ mod tests {
             paste(tab, text);
             let _ = super::key(tab, &key(KeyCode::Enter));
         };
-        // The server: from what it is now, to a hosted API's (past the audits' and approval's rows).
-        for _ in 0..15 {
+        // The server: from what it is now, to a hosted API's (past the audits', approval's and MoR's rows).
+        for _ in 0..16 {
             let _ = super::key(&mut tab, &key(KeyCode::Down));
         }
         let _ = super::key(&mut tab, &key(KeyCode::Enter));

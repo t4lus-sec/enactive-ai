@@ -116,6 +116,12 @@ struct Progress {
     /// Whether Phase 1 extracted facts have already been staged into `fact_staged`.
     #[serde(default)]
     facts_staged: bool,
+    /// Whether MoR domain sorting already ran for this window (resumable).
+    #[serde(default)]
+    mor_sorted: bool,
+    /// Cached summary from MoR domain sorting.
+    #[serde(default)]
+    mor_sort_summary: Option<String>,
     /// Intermediate tree rollups (`group_hash -> merged_digest`), resumable.
     #[serde(default)]
     rollups: Vec<(String, String)>,
@@ -874,6 +880,7 @@ struct TrackSpec<'a> {
 struct TrackOutput {
     summary: String,
     episode_ids: Vec<String>,
+    mor_sort_summary: Option<String>,
 }
 
 pub(super) fn run_base(
@@ -895,6 +902,7 @@ pub(super) fn run_base(
     let output = run_track(memory, input, &spec)?;
     let mut result = consolidate(memory, input, threads, state, output.summary)?;
     result.episode_ids = output.episode_ids;
+    result.mor_sort_summary = output.mor_sort_summary;
     if let Err(error) = fs::remove_file(&journal_path) {
         crate::terminal::warn_status(&format!(
             "[sleep] checkpoint committed; old batch journal cleanup: {error}"
@@ -989,6 +997,8 @@ fn run_track(memory: &Hippocampus, input: &SleepInput, spec: &TrackSpec<'_>) -> 
                 pending_slots: Vec::new(),
                 merged_episodes: Vec::new(),
                 facts_staged: false,
+                mor_sorted: false,
+                mor_sort_summary: None,
                 rollups: Vec::new(),
                 integrated: None,
             }
@@ -1396,6 +1406,56 @@ fn run_track(memory: &Hippocampus, input: &SleepInput, spec: &TrackSpec<'_>) -> 
         crate::facts::nudge(world);
     }
 
+    // ---------------- Phase 3.5: MoR domain sorting (base track, redacted archive only) ----------------
+    if !private && !progress.mor_sorted && crate::jobs::open_job().is_none() {
+        let mor_dir = crate::mor::mor_root();
+        let share_dir = crate::mor::share_root();
+        let mut known_projects = crate::mor::sleep_sort::unrestricted_projects(&share_dir);
+        for blocked in crate::jobs::blocked_project_names() {
+            if !known_projects.iter().any(|p| p.eq_ignore_ascii_case(&blocked)) {
+                known_projects.push(blocked);
+            }
+        }
+        let approval_on = crate::approval::enabled();
+        let mut total = crate::mor::sleep_sort::SortOutcome::default();
+        let mut chunk: Vec<RecalledEvent> = Vec::new();
+        let mut bytes = 0usize;
+        for ev in &input.source_events {
+            let ev_len = ev.content.len().min(1_200) + 64;
+            if !chunk.is_empty() && (chunk.len() >= 40 || bytes + ev_len > 18_000) {
+                let batch_out = crate::mor::sleep_sort::sort_batch_with_model(
+                    &mor_dir,
+                    &share_dir,
+                    &chunk,
+                    &known_projects,
+                    approval_on,
+                );
+                total.merge(batch_out);
+                chunk.clear();
+                bytes = 0;
+            }
+            bytes += ev_len;
+            chunk.push(ev.clone());
+        }
+        if !chunk.is_empty() {
+            let batch_out = crate::mor::sleep_sort::sort_batch_with_model(
+                &mor_dir,
+                &share_dir,
+                &chunk,
+                &known_projects,
+                approval_on,
+            );
+            total.merge(batch_out);
+        }
+        if let Some(summary) = total.summary() {
+            crate::llm::background_log(&format!("{tag} {summary}"));
+            crate::terminal::say_done(&format!("{tag} {summary}"));
+            progress.mor_sort_summary = Some(summary);
+        }
+        progress.mor_sorted = true;
+        save_progress(path, &progress, private)?;
+    }
+
     // ---------------- Phase 4: Parallel tree compaction -> checkpoint ----------------
     if progress.integrated.is_none() {
         let compact_started = std::time::Instant::now();
@@ -1538,6 +1598,7 @@ fn run_track(memory: &Hippocampus, input: &SleepInput, spec: &TrackSpec<'_>) -> 
     Ok(TrackOutput {
         summary: progress.integrated.clone().unwrap(),
         episode_ids: episode_session.committed_ids(),
+        mor_sort_summary: progress.mor_sort_summary.clone(),
     })
 }
 
@@ -1692,6 +1753,8 @@ mod tests {
             pending_slots: Vec::new(),
             merged_episodes: Vec::new(),
             facts_staged: false,
+            mor_sorted: false,
+            mor_sort_summary: None,
             rollups: Vec::new(),
             integrated: None,
         };

@@ -179,6 +179,10 @@ pub struct Job {
     /// mirror) is blocked whenever this job is paused or closed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<String>,
+    /// MoR (Mixture of RAG) domain names linked to this job (bound directly or
+    /// archived on close). Blocked whenever this job is paused or closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mor_domains: Vec<String>,
 }
 
 /// Counts from a close. Numbers only: naming what was removed would put some of
@@ -219,6 +223,15 @@ pub struct Purged {
     /// Consolidated episodes removed with the job's sidecar.
     #[serde(default)]
     pub sidecar_episodes: usize,
+    /// MoR domains archived into `data/job_archives/` and purged from live stores.
+    #[serde(default)]
+    pub mor_domains_archived: usize,
+    /// MoR chunks purged from live domain indexes on close.
+    #[serde(default)]
+    pub mor_chunks_purged: usize,
+    /// Linked project folders archived into `data/job_archives/` on close.
+    #[serde(default)]
+    pub projects_archived: usize,
 }
 
 /// Everything temporarily removed from live stores while a job is paused,
@@ -241,6 +254,8 @@ struct PausedVault {
     worker_journal: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     goal: Option<crate::goal::StashedGoal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mor_paused: Option<crate::mor::job_lifecycle::PausedMorState>,
 }
 
 impl PausedVault {
@@ -313,6 +328,23 @@ impl PausedVault {
         }
         if self.goal.is_none() {
             self.goal = incoming.goal;
+        }
+        if let Some(inc_mor) = incoming.mor_paused {
+            match &mut self.mor_paused {
+                None => self.mor_paused = Some(inc_mor),
+                Some(cur) => {
+                    for a in inc_mor.active {
+                        if !cur.active.contains(&a) {
+                            cur.active.push(a);
+                        }
+                    }
+                    for p in inc_mor.pinned {
+                        if !cur.pinned.contains(&p) {
+                            cur.pinned.push(p);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -830,6 +862,96 @@ pub fn blocked_project_names() -> Vec<String> {
     .unwrap_or_default()
 }
 
+/// MoR domain names directly listed on any paused or closed job in `jobs.json`.
+pub fn blocked_mor_domain_names() -> Vec<String> {
+    with(|jobs| {
+        jobs.jobs
+            .iter()
+            .filter(|job| matches!(job.state, State::Paused | State::Closed))
+            .flat_map(|job| job.mor_domains.iter().cloned())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Public fail-closed check for whether `jobs.json` could not be read.
+pub fn jobs_unreadable() -> bool {
+    unreadable()
+}
+
+/// Automatically record a MoR domain created while a job is open so pause/close
+/// always tracks and blocks it even after live manifests are purged on close.
+pub fn auto_link_mor_domain(domain: &str) {
+    let clean = domain.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return;
+    }
+    let Some(open_name) = open_job() else { return };
+    let _ = change(|jobs| {
+        if let Some(job) = jobs.get_mut(&open_name)
+            && !job.mor_domains.iter().any(|d| d.eq_ignore_ascii_case(&clean))
+        {
+            job.mor_domains.push(clean);
+        }
+        Ok(())
+    });
+}
+
+const SLEEP_PAUSED_MARKER: &str = "sleep_paused_job.json";
+
+/// Pause any currently open job before deep sleep or archive backfill so sleep
+/// strictly operates on the redacted archive and unrestricted projects.
+/// Persists a crash-safe marker (`data/sleep_paused_job.json`) so a crash mid-sleep
+/// leaves the job safely paused until explicitly resumed.
+pub fn pause_open_for_sleep(memory: &Hippocampus) -> Result<Option<String>> {
+    if unreadable() {
+        return Err(format!("cannot pause open job: {FILE} could not be read"));
+    }
+    let Some(name) = open_job() else {
+        return Ok(None);
+    };
+    let marker_path = data_dir(memory).join(SLEEP_PAUSED_MARKER);
+    let payload = serde_json::json!({
+        "job": name,
+        "paused_at": Local::now().to_rfc3339(),
+    });
+    let mut bytes = serde_json::to_vec_pretty(&payload).unwrap_or_default();
+    bytes.push(b'\n');
+    let _ = crate::util::write_private(&marker_path, &bytes);
+    match pause(memory, &name) {
+        Ok(_) => Ok(Some(name)),
+        Err(err) => {
+            let _ = fs::remove_file(&marker_path);
+            Err(err)
+        }
+    }
+}
+
+/// Resume only the job that sleep auto-paused once deep sleep completes or exits.
+pub fn resume_after_sleep(memory: &Hippocampus, name: &str) -> Result<String> {
+    let marker_path = data_dir(memory).join(SLEEP_PAUSED_MARKER);
+    let _ = fs::remove_file(&marker_path);
+    resume(memory, name)
+}
+
+/// On startup, clear any leftover `sleep_paused_job.json` marker from a crash during
+/// deep sleep and return an informational operator note (leaving the job safely paused).
+pub fn note_sleep_paused_recovery(data: &Path) -> Option<String> {
+    let marker_path = data.join(SLEEP_PAUSED_MARKER);
+    if !marker_path.exists() {
+        return None;
+    }
+    let job_name = fs::read_to_string(&marker_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("job")?.as_str().map(str::to_string));
+    let _ = fs::remove_file(&marker_path);
+    let name = job_name?;
+    Some(format!(
+        "[job] previous deep sleep exited while \"{name}\" was auto-paused; it remains safely paused until `/job resume {name}`"
+    ))
+}
+
 /// The job associated with top-level project `project`, if any (case-insensitive).
 pub fn job_of_project(project: &str) -> Option<(String, State)> {
     let needle = project.trim();
@@ -893,11 +1015,12 @@ pub fn rename_project(old_name: &str, new_name: &str) {
 
 /// True when `call` (its tool name or arguments, in raw, escaped, encoded,
 /// homoglyph or separated form) references any paused/closed job name or any
-/// project/board linked to a paused/closed job.
+/// project/board/MoR domain linked to a paused/closed job.
 pub fn blocks_tool_call(call: &crate::types::ToolCall) -> bool {
     let blocked_jobs = blocked_job_names();
     let blocked_projects = blocked_project_names();
-    if blocked_jobs.is_empty() && blocked_projects.is_empty() {
+    let blocked_mor = crate::mor::blocked_domain_names();
+    if blocked_jobs.is_empty() && blocked_projects.is_empty() && blocked_mor.is_empty() {
         return false;
     }
     let blocked_boards = crate::projects::blocked_board_names();
@@ -906,19 +1029,27 @@ pub fn blocks_tool_call(call: &crate::types::ToolCall) -> bool {
         &blocked_jobs,
         &blocked_projects,
         &blocked_boards,
+        &blocked_mor,
     )
 }
 
 /// True when a tool's output (or any arbitrary text exposed to the agent)
-/// references a paused/closed job name in any form or a blocked project/board.
+/// references a paused/closed job name in any form or a blocked project/board/MoR domain.
 pub fn blocks_tool_output(text: &str) -> bool {
     let blocked_jobs = blocked_job_names();
     let blocked_projects = blocked_project_names();
-    if blocked_jobs.is_empty() && blocked_projects.is_empty() {
+    let blocked_mor = crate::mor::blocked_domain_names();
+    if blocked_jobs.is_empty() && blocked_projects.is_empty() && blocked_mor.is_empty() {
         return false;
     }
     let blocked_boards = crate::projects::blocked_board_names();
-    guard::blocks_any(&[text], &blocked_jobs, &blocked_projects, &blocked_boards)
+    guard::blocks_any(
+        &[text],
+        &blocked_jobs,
+        &blocked_projects,
+        &blocked_boards,
+        &blocked_mor,
+    )
 }
 
 /// Alias of `blocks_tool_output` for filtering agent-visible notices/notes.
@@ -1564,6 +1695,7 @@ fn start(memory: &Hippocampus, name: &str, explicit_project: Option<&str>) -> Re
             vault: None,
             sidecar: Some(crate::conversations::new_uuid()),
             projects,
+            mor_domains: Vec::new(),
         });
         Ok(())
     })?;
@@ -1658,8 +1790,9 @@ fn stash_paused_job(memory: &Hippocampus, name: &str, closing_open_span: bool) -
     let world = memory.archive_path().with_file_name("world_model.sqlite3");
     let at = Local::now().to_rfc3339();
 
-    let (existing_vault_id, windows_initial) = with(|jobs| {
-        jobs.get(name).map(|job| (job.vault.clone(), job.windows()))
+    let (existing_vault_id, windows_initial, job_projects) = with(|jobs| {
+        jobs.get(name)
+            .map(|job| (job.vault.clone(), job.windows(), job.projects.clone()))
     })
     .flatten()
     .ok_or_else(|| format!("no job {name}"))?;
@@ -1709,6 +1842,18 @@ fn stash_paused_job(memory: &Hippocampus, name: &str, closing_open_span: bool) -
             staged_facts: crate::facts::snapshot_staged_ranges(&world, &ranges).unwrap_or_default(),
             worker_journal: crate::subagent::snapshot_journal_windows(&windows).unwrap_or_default(),
             goal: crate::goal::snapshot_for_pause(name),
+            mor_paused: if passes == 0 {
+                match crate::mor::pause_for_job(name, &job_projects) {
+                    Ok(saved) if !saved.active.is_empty() || !saved.pinned.is_empty() => Some(saved),
+                    Ok(_) => None,
+                    Err(error) => {
+                        report.notes.push(format!("unmounting MoR domains failed: {error}"));
+                        None
+                    }
+                }
+            } else {
+                None
+            },
         };
         // Avoid storing an empty semantic payload.
         if incoming.semantic.as_ref().is_some_and(|s| s.events.is_empty()) {
@@ -2023,6 +2168,18 @@ fn resume(memory: &Hippocampus, name: &str) -> Result<String> {
     crate::context::resume::forget(data);
     mark_rotation_owed();
     crate::projects::scan();
+    if let Some(stashed_mor) = vault.as_ref().and_then(|v| v.mor_paused.as_ref()) {
+        match crate::mor::resume_for_job(stashed_mor) {
+            Ok(overflow) if !overflow.is_empty() => {
+                notes.push(format!(
+                    "MoR domain(s) unblocked but waiting for a free active slot (5 total cap): {}",
+                    overflow.join(", ")
+                ));
+            }
+            Ok(_) => {}
+            Err(error) => notes.push(format!("restoring MoR domains failed: {error}")),
+        }
+    }
 
     let mut reply = format!("[job] {name} open again from event #{from}.");
     if vault.is_some() {
@@ -2302,6 +2459,23 @@ fn close(memory: &Hippocampus, name: &str, confirmed: bool) -> Result<String> {
         delete_sidecar(data, sid);
     }
 
+    let (job_projects, job_mor_domains) = with(|jobs| {
+        jobs.get(name)
+            .map(|j| (j.projects.clone(), j.mor_domains.clone()))
+    })
+    .flatten()
+    .unwrap_or_default();
+    let mut archived_mor_names: Vec<String> = Vec::new();
+    match crate::mor::archive_and_purge_for_job(name, &job_projects, &job_mor_domains) {
+        Ok((mor_counts, domain_names)) => {
+            purged.mor_domains_archived = mor_counts.domains_archived;
+            purged.mor_chunks_purged = mor_counts.chunks_purged;
+            purged.projects_archived = mor_counts.projects_archived;
+            archived_mor_names = domain_names;
+        }
+        Err(error) => failed("archiving & purging MoR domains", error),
+    }
+
     let pin = memory.archive_path().with_file_name("daily_sleep_window.json");
     if pin.exists()
         && let Err(error) = fs::remove_file(&pin) {
@@ -2323,6 +2497,11 @@ fn close(memory: &Hippocampus, name: &str, confirmed: bool) -> Result<String> {
         job.typed_elsewhere.clear();
         job.vault = None;
         job.sidecar = None;
+        for dom in &archived_mor_names {
+            if !job.mor_domains.iter().any(|d| d.eq_ignore_ascii_case(dom)) {
+                job.mor_domains.push(dom.clone());
+            }
+        }
         Ok(())
     })?;
     crate::projects::scan();
@@ -2335,10 +2514,18 @@ fn close(memory: &Hippocampus, name: &str, confirmed: bool) -> Result<String> {
     } else {
         String::new()
     };
+    let mor_note = if purged.mor_domains_archived > 0 || purged.projects_archived > 0 {
+        format!(
+            ", {} MoR domain(s) archived & purged ({} chunks), {} project(s) archived",
+            purged.mor_domains_archived, purged.mor_chunks_purged, purged.projects_archived
+        )
+    } else {
+        String::new()
+    };
     let mut report = format!(
         "[job] {name} closed. Removed: {} archive events' content, {} saved calls ({} stored objects), \
          {} gists, {} open items, {} compaction windows, {} staged facts, {} mistakes, {} typed lines, \
-         {} worker records, {} keyword rows, {} semantic rows{sidecar_note}.",
+         {} worker records, {} keyword rows, {} semantic rows{sidecar_note}{mor_note}.",
         purged.events,
         purged.calls,
         purged.blobs,

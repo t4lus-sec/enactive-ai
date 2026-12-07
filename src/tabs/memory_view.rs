@@ -94,12 +94,14 @@ pub enum Section {
     Archive,
     Threads,
     World,
+    /// MoR (Mixture of RAG) domains, stored sources, and staged sleep entries.
+    Mor,
     /// The agent's open loops (and those closed), which the operator can close.
     Loops,
     Redactions,
 }
 
-const SECTIONS: [Section; 5] = [Section::Archive, Section::Threads, Section::World, Section::Loops, Section::Redactions];
+const SECTIONS: [Section; 6] = [Section::Archive, Section::Threads, Section::World, Section::Mor, Section::Loops, Section::Redactions];
 
 impl Section {
     fn name(self) -> &'static str {
@@ -107,6 +109,7 @@ impl Section {
             Section::Archive => "archive",
             Section::Threads => "threads",
             Section::World => "world",
+            Section::Mor => "mor",
             Section::Loops => "loops",
             Section::Redactions => "redactions",
         }
@@ -148,6 +151,7 @@ enum Kind {
     Record(String),
     Request(u64),
     Loop(String),
+    MorDomain(String),
 }
 
 impl Kind {
@@ -255,8 +259,8 @@ pub struct State {
     /// An event shown in the strip in place of the selected row: one stepped
     /// to with `[` `]`, or gone to from a record's evidence.
     shown_event: Option<u64>,
-    selected: [Option<String>; 5],
-    top: [usize; 5],
+    selected: [Option<String>; 6],
+    top: [usize; 6],
     /// Groups and models folded or unfolded by hand (against their default).
     toggled: HashSet<String>,
     data: Option<(Instant, Data)>,
@@ -733,6 +737,48 @@ impl State {
                 }
                 out
             }
+            Section::Mor => {
+                let summary = crate::mor::overview_summary();
+                summary
+                    .domains
+                    .into_iter()
+                    .map(|dom| {
+                        let (style, tag) = if dom.active {
+                            (Style::Success, if dom.pinned { "on·pin" } else { "on" })
+                        } else {
+                            (Style::Dim, "off")
+                        };
+                        let head = format!("  {:<18}", clip(&dom.name, 17));
+                        let state = format!("{tag:<8}{:<8}", dom.kind);
+                        let mut tail = format!(
+                            "{} docs ({} stored), {}/{} emb",
+                            dom.documents, dom.stored_sources, dom.chunks_embedded, dom.chunks_total
+                        );
+                        if dom.pending_ingest > 0 {
+                            tail.push_str(&format!(" · {} pending", dom.pending_ingest));
+                        }
+                        if dom.pending_sleep > 0 {
+                            tail.push_str(&format!(" · {} sleep", dom.pending_sleep));
+                        }
+                        let room = width.saturating_sub(text_width(&head) + text_width(&state) + 1);
+                        Row {
+                            kind: Kind::MorDomain(dom.name),
+                            line: vec![
+                                (if dom.active { Style::Bold } else { Style::Dim }, head),
+                                (style, state),
+                                (
+                                    if dom.pending_ingest > 0 || dom.pending_sleep > 0 {
+                                        Style::Warn
+                                    } else {
+                                        Style::Plain
+                                    },
+                                    clip(&tail, room),
+                                ),
+                            ],
+                        }
+                    })
+                    .collect()
+            }
             Section::Loops => {
                 let distance = self.data().loop_distance;
                 let mut loops = self.data().loops.clone();
@@ -829,7 +875,91 @@ impl State {
             Some(Kind::Record(id)) => self.record_doc(id),
             Some(Kind::Request(n)) => self.request_doc(*n),
             Some(Kind::Loop(id)) => self.loop_doc(id),
+            Some(Kind::MorDomain(name)) => self.mor_doc(name),
         }
+    }
+
+    fn mor_doc(&self, name: &str) -> Vec<DocLine> {
+        let mor_root = crate::mor::mor_root();
+        let share_root = crate::mor::share_root();
+        let Some(m) = crate::mor::manifest::load_manifest(&mor_root, name) else {
+            return vec![DocLine::label(Style::Problem, format!("MoR domain '{name}' not found"))];
+        };
+        let state = crate::mor::manifest::load_state(&mor_root);
+        let active = state.active.iter().any(|n| n == name);
+        let pinned = state.pinned.iter().any(|n| n == name);
+        let sources = crate::mor::ingest::list_stored_sources(&mor_root, name);
+        let pending_sleep = crate::mor::manifest::load_sleep_pending(&mor_root, name);
+        let mut out = vec![DocLine {
+            spans: vec![
+                (Style::Heading, format!("mor: {}", m.name)),
+                (
+                    Style::Dim,
+                    format!(
+                        " · {} · {} · {}{}",
+                        m.kind.as_str(),
+                        m.chunk_profile.as_str(),
+                        if active { "active" } else { "inactive" },
+                        if pinned { " (pinned)" } else { "" }
+                    ),
+                ),
+            ],
+            words: false,
+            link: None,
+            start: false,
+        }];
+        out.push(DocLine::blank());
+        text_lines(&mut out, Style::Plain, &m.description);
+        out.push(DocLine::blank());
+        out.push(DocLine::label(
+            Style::Dim,
+            format!(
+                "drop folder: {}/",
+                crate::share::sync::home_short(&crate::mor::manifest::domain_share_dir(&share_root, name))
+            ),
+        ));
+        out.push(DocLine::label(
+            Style::Dim,
+            format!(
+                "source store: {} ({} doc(s))",
+                crate::mor::manifest::domain_sources_dir(&mor_root, name).display(),
+                sources.len()
+            ),
+        ));
+        if let Some(proj) = &m.project {
+            out.push(DocLine::label(Style::Dim, format!("linked project: {proj}")));
+        }
+        if !pending_sleep.is_empty() {
+            out.push(DocLine::blank());
+            out.push(DocLine::label(
+                Style::Warn,
+                format!("staged sleep entries ({}) — press a to approve, x to reject:", pending_sleep.len()),
+            ));
+            for entry in pending_sleep.iter().take(10) {
+                out.push(DocLine::words(
+                    Style::Plain,
+                    format!("  - [_sleep/{}.md] {}: {}", entry.topic, entry.title, crate::mor::chunker::truncate_utf8(&entry.body, 140)),
+                ));
+            }
+        }
+        if !sources.is_empty() {
+            out.push(DocLine::blank());
+            out.push(DocLine::label(Style::Dim, "stored source documents:"));
+            for src in sources.iter().take(30) {
+                let mark = if src.snapshot_present { "ok" } else { "MISSING" };
+                out.push(DocLine::words(
+                    Style::Plain,
+                    format!(
+                        "  [{mark}] {}:{} ({}, {} B, origin={})",
+                        src.source_root, src.rel_path, src.format, src.bytes, src.origin
+                    ),
+                ));
+            }
+            if sources.len() > 30 {
+                out.push(DocLine::label(Style::Dim, format!("  … and {} more", sources.len() - 30)));
+            }
+        }
+        out
     }
 
     fn event_doc(&mut self, id: u64) -> Vec<DocLine> {
@@ -1462,6 +1592,13 @@ pub(super) fn body(tab: &mut Open, width: usize, rows: usize) -> (Vec<Line>, Foo
         }
         (None, Section::Threads) => vec![(Style::Dim, "  by state".into())],
         (None, Section::World) => vec![(Style::Dim, "  teal: review".into())],
+        (None, Section::Mor) => {
+            let s = crate::mor::overview_summary();
+            vec![(
+                Style::Dim,
+                format!("  {}/{} active (s0ma + 4 max) · o toggle · i ingest", s.active_count, s.max_active),
+            )]
+        }
         (None, Section::Loops) => {
             let open = state.data().loops.iter().filter(|entry| entry.status == crate::open_loops::LoopStatus::Open).count();
             vec![(Style::Dim, format!("  {open} open · teal: stale"))]
@@ -1499,6 +1636,7 @@ pub(super) fn body(tab: &mut Open, width: usize, rows: usize) -> (Vec<Line>, Foo
             Section::Archive => "nothing found",
             Section::Threads => "no threads yet",
             Section::World => "no models yet",
+            Section::Mor => "no MoR domains yet",
             Section::Loops => "no loops yet",
             Section::Redactions => "no redactions yet",
         }))]);
@@ -1633,6 +1771,12 @@ pub(super) fn body(tab: &mut Open, width: usize, rows: usize) -> (Vec<Line>, Foo
             Section::World => {
                 hints.push(("h", "history"));
                 hints.push(("p", "pin"));
+            }
+            Section::Mor => {
+                hints.push(("o", "on/off"));
+                hints.push(("i", "ingest"));
+                hints.push(("a", "approve sleep"));
+                hints.push(("x", "reject sleep"));
             }
             Section::Loops => {
                 hints.push(("d", "done"));
@@ -2142,6 +2286,47 @@ pub(super) fn key(tab: &mut Open, key: &KeyEvent, page: usize) -> Outcome {
                 Some(_) if !tab.memory.marks.is_empty() => begin_review(tab),
                 Some(request) => tab.note(format!("#{} is {} already", request.request, crate::redact::state_word(request.state)), true),
                 None => {}
+            }
+        }
+        KeyCode::Char('o') if section == Section::Mor => {
+            if let Some(Kind::MorDomain(name)) = selected_kind(&mut tab.memory) {
+                let state = crate::mor::manifest::load_state(&crate::mor::mor_root());
+                let cmd = if state.active.iter().any(|n| n == &name) {
+                    format!("/mor off {name}")
+                } else {
+                    format!("/mor on {name}")
+                };
+                match crate::overview::queue(&cmd) {
+                    Ok(()) => tab.note(format!("queued {cmd}"), false),
+                    Err(e) => tab.note(e, true),
+                }
+            }
+        }
+        KeyCode::Char('i') if section == Section::Mor => {
+            if let Some(Kind::MorDomain(name)) = selected_kind(&mut tab.memory) {
+                let cmd = format!("/mor ingest {name}");
+                match crate::overview::queue(&cmd) {
+                    Ok(()) => tab.note(format!("queued {cmd}"), false),
+                    Err(e) => tab.note(e, true),
+                }
+            }
+        }
+        KeyCode::Char('a') if section == Section::Mor && tab.memory.marks.is_empty() => {
+            if let Some(Kind::MorDomain(name)) = selected_kind(&mut tab.memory) {
+                let cmd = format!("/mor approve-sleep {name}");
+                match crate::overview::queue(&cmd) {
+                    Ok(()) => tab.note(format!("queued {cmd}"), false),
+                    Err(e) => tab.note(e, true),
+                }
+            }
+        }
+        KeyCode::Char('x') if section == Section::Mor => {
+            if let Some(Kind::MorDomain(name)) = selected_kind(&mut tab.memory) {
+                let cmd = format!("/mor reject-sleep {name}");
+                match crate::overview::queue(&cmd) {
+                    Ok(()) => tab.note(format!("queued {cmd}"), false),
+                    Err(e) => tab.note(e, true),
+                }
             }
         }
         KeyCode::Char('a') if !tab.memory.marks.is_empty() => begin_review(tab),

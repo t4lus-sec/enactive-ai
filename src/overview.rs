@@ -66,6 +66,12 @@ pub struct Snapshot {
     pub goal_set: bool,
     /// As `/job list` says it.
     pub jobs: String,
+    /// One-line MoR (Mixture of RAG) status summary (`N/5 active ...`).
+    #[serde(default)]
+    pub mor_line: String,
+    /// Full `/mor` catalog output for the detail pane.
+    #[serde(default)]
+    pub mor_detail: String,
     pub mcp: Vec<Server>,
     /// The MCP config's place and its warnings.
     pub mcp_notes: Vec<String>,
@@ -267,6 +273,8 @@ pub fn allowed(command: &str) -> bool {
             | ["/audit", "policy", _]
             // The projects tab's n a, from an attached terminal.
             | ["/audit", "start", ..]
+            // MoR (Mixture of RAG) toggles, ingest, and sleep approval from Alt+O / Alt+M.
+            | ["/mor", "on" | "off" | "ingest" | "approve-sleep" | "reject-sleep", _]
     )
 }
 

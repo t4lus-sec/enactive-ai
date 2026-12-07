@@ -57,6 +57,8 @@ pub const COMMANDS: &[Command] = &[
     cmd("/machine", "where the agent works: vm (its own) or host (this computer), from the next start", &["status", "host", "vm", "toggle"], true),
     cmd("/mcp", "MCP servers: status, tools, reload", &["status", "tools", "reload"], true),
     cmd("/mode", "reasoning profile; /mode workers <level> for subagents", &["auto", "instruct", "low", "medium", "xhigh", "workers"], true),
+    cmd("/mor", "Mixture of RAG domains (s0ma core + up to 4 active): create, on/off, ingest, sources, rebuild, backfill", &["list", "create", "on", "off", "pin", "unpin", "ingest", "sources", "rebuild", "review-sleep", "approve-sleep", "reject-sleep", "refresh-system", "backfill", "status", "search", "embed", "delete", "help"], true),
+    cmd("/rag", "alias for /mor (Mixture of RAG)", &["list", "create", "on", "off", "pin", "unpin", "ingest", "sources", "rebuild", "review-sleep", "approve-sleep", "reject-sleep", "refresh-system", "backfill", "status", "search", "embed", "delete", "help"], true),
     cmd("/model", "the model server: /model server <url>, name <name>, type local|hosted, context <tokens>, key clear (set the key in the overview, Alt+O)", &["status", "server", "name", "type", "context", "key"], true),
     cmd("/shell", "shells: list, new, close, mode", &["list", "new", "close", "mode"], true),
     cmd("/now", "while s0ma works: send this now, not after its current step (or ctrl+s)", &[], true),

@@ -575,6 +575,19 @@ impl App {
         // temporarily redact any legacy paused job (vault: None), and hide
         // blocked projects' boards/audits BEFORE share sync or context resume.
         crate::jobs::reconcile_paused(&memory);
+        if let Some(note) = crate::jobs::note_sleep_paused_recovery(&data_dir) {
+            crate::terminal::say_note(&note);
+        }
+        // MoR (Mixture of RAG): bootstrap always-on `s0ma` core + one-time Step A
+        // backwards-compatibility sync (world_model + existing unrestricted projects).
+        match crate::mor::init(&data_dir, &crate::share::receive_dir()) {
+            Ok(report) if !report.already_done => {
+                crate::terminal::say_note(&format!("[mor] {}", report.summary()));
+            }
+            Ok(_) => {}
+            Err(error) => crate::terminal::warn(&format!("[mor] initialization failed: {error}")),
+        }
+        crate::mor::start();
         if let Some(notice) = crate::goal::startup_notice() {
             crate::terminal::say_note(&notice);
         }
@@ -1417,6 +1430,27 @@ impl App {
             Some(Ok(text) | Err(text)) => text,
             None => String::new(),
         };
+        let mor_summary = crate::mor::overview_summary();
+        let mor_line = {
+            let mut s = format!(
+                "{}/{} active ({})",
+                mor_summary.active_count,
+                mor_summary.max_active,
+                if mor_summary.active_names.is_empty() {
+                    "none".to_string()
+                } else {
+                    mor_summary.active_names.join(", ")
+                }
+            );
+            if mor_summary.total_pending_ingest > 0 {
+                s.push_str(&format!(" · {} pending ingest", mor_summary.total_pending_ingest));
+            }
+            if mor_summary.total_pending_sleep > 0 {
+                s.push_str(&format!(" · {} sleep staged", mor_summary.total_pending_sleep));
+            }
+            s
+        };
+        let mor_detail = crate::mor::handle_command("", &self.memory);
         let (mcp, mcp_notes) = crate::mcp::summaries();
         let context = self.overview_context();
         crate::overview::Snapshot {
@@ -1437,6 +1471,8 @@ impl App {
             goal_set: crate::goal::current().is_some(),
             goal,
             jobs,
+            mor_line,
+            mor_detail,
             mcp,
             mcp_notes,
             mcp_config: crate::mcp::config_path().map(|path| path.display().to_string()),
@@ -1571,6 +1607,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         tools.extend(archive::recall::tool_definitions());
         tools.extend(crate::subagent::tool_definitions());
         tools.extend(crate::skills::tool_definitions_with_write());
+        tools.extend(crate::mor::tool_definitions());
         tools.extend(crate::world_model::tool_definitions());
 
         tools.extend(threads::tool_definitions());
@@ -1674,6 +1711,43 @@ impl App {
         // lane before checking that all of them are free.
         self.fold_prep.quiesce();
         crate::subagent::prepare_for_sleep(&mut self.memory)?;
+        // Always pause any open job before deep sleep so consolidation and MoR
+        // sorting strictly run on the redacted archive and unrestricted projects.
+        // Auto-resume ONLY the job that sleep paused when sleep finishes or exits.
+        struct SleepJobGuard {
+            memory: Hippocampus,
+            job: Option<String>,
+        }
+        impl SleepJobGuard {
+            fn resume_now(&mut self) {
+                if let Some(name) = self.job.take() {
+                    match crate::jobs::resume_after_sleep(&self.memory, &name) {
+                        Ok(_) => crate::terminal::say_status(&format!(
+                            "[sleep] resumed job \"{name}\" after deep sleep"
+                        )),
+                        Err(err) => crate::terminal::warn(&format!(
+                            "[sleep] job \"{name}\" stayed paused after deep sleep ({err}); run /job resume {name}"
+                        )),
+                    }
+                }
+            }
+        }
+        impl Drop for SleepJobGuard {
+            fn drop(&mut self) {
+                self.resume_now();
+            }
+        }
+        let sleep_paused_job = crate::jobs::pause_open_for_sleep(&self.memory)
+            .map_err(|e| format!("could not pause open job for deep sleep: {e}"))?;
+        if let Some(ref name) = sleep_paused_job {
+            crate::terminal::say_status(&format!(
+                "[sleep] auto-paused job \"{name}\" so deep sleep works off the redacted archive and unrestricted projects"
+            ));
+        }
+        let mut sleep_job_guard = SleepJobGuard {
+            memory: self.memory.clone(),
+            job: sleep_paused_job,
+        };
         let Some(sleep_plan) = sleep::prepare(&self.memory)? else {
             return Ok(None);
         };
@@ -1797,6 +1871,10 @@ impl App {
             }
         };
 
+        // Resume the sleep-paused job before rebuilding live working context so
+        // the post-sleep context restores its memories and active MoR domains cleanly.
+        sleep_job_guard.resume_now();
+
         let runtime = llm::retry_read("runtime context rebuild", || {
             runtime_context::build(
                 runtime_context::ContextMode::Rotated,
@@ -1821,6 +1899,11 @@ impl App {
         } else {
             ""
         };
+        let mor_note = deep_sleep
+            .mor_sort_summary
+            .as_deref()
+            .map(|s| format!(" {s}."))
+            .unwrap_or_default();
 
         // The manifest: what this pass actually stored, as one archive event.
         //
@@ -1832,13 +1915,13 @@ impl App {
         let manifest = if all_episode_ids.is_empty() {
             format!(
                 "{SLEEP_MANIFEST_START} in {:.0}s, covering events through #{through}{sidecar_note}. \
-                 No new episodes were committed this pass.",
+                 No new episodes were committed this pass.{mor_note}",
                 sleep_started.elapsed().as_secs_f64(),
             )
         } else {
             format!(
                 "{SLEEP_MANIFEST_START} in {:.0}s, covering events through #{through}{sidecar_note}. \
-                 Committed {total_episodes} episode(s): {}. Read any of them with episode_get.",
+                 Committed {total_episodes} episode(s): {}. Read any of them with episode_get.{mor_note}",
                 sleep_started.elapsed().as_secs_f64(),
                 all_episode_ids.join(", "),
             )

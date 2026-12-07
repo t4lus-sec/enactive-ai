@@ -488,6 +488,8 @@ pub struct Pass {
     lookahead: Option<LookaheadOutcome>,
     /// The facts pushed, when the fact lookahead ran (`memory/recall_push.rs`).
     facts: Option<LookaheadOutcome<crate::memory::recall_push::FactsFound>>,
+    /// Active-domain MoR (Mixture of RAG) lookahead hits (`s0ma` + up to 4 active domains).
+    mor: Option<LookaheadOutcome<Vec<crate::mor::index::MorHit>>>,
     /// The query rewrite both lookaheads searched with, when it ran.
     rewrite: Option<std::sync::Arc<crate::memory::recall_push::PlanSlot>>,
 }
@@ -535,7 +537,8 @@ pub fn check(memory: &Hippocampus, conversation: &[Message], input: &str) -> Opt
     let lookahead = archive_lookahead(memory, &config, input, std::sync::Arc::clone(&plan));
     let facts = (push.mode != crate::memory::recall_push::PushMode::Off)
         .then(|| crate::memory::recall_push::fact_lookahead(memory, input, conversation, std::sync::Arc::clone(&plan), push));
-    let mut pass = run_with(&url, &config, conversation, input, &shortlist, lookahead, facts);
+    let mor = mor_lookahead(input, std::sync::Arc::clone(&plan));
+    let mut pass = run_with(&url, &config, conversation, input, &shortlist, lookahead, facts, mor);
     pass.rewrite = Some(plan);
     crate::terminal::say_note(&pass.status_line());
     pass.audit(input);
@@ -620,6 +623,22 @@ fn archive_lookahead(
     }))
 }
 
+type MorLookahead = Box<dyn FnOnce() -> Result<Vec<crate::mor::index::MorHit>, String> + Send>;
+
+fn mor_lookahead(
+    input: &str,
+    plan: std::sync::Arc<crate::memory::recall_push::PlanSlot>,
+) -> Option<MorLookahead> {
+    let query = input.trim().to_owned();
+    if query.is_empty() {
+        return None;
+    }
+    Some(Box::new(move || {
+        let q = plan.plan().map(|p| p.query.clone()).unwrap_or(query);
+        Ok(crate::mor::lookahead(&q, 5))
+    }))
+}
+
 /// One pass at startup: compiles the constraint grammar and opens the pooled
 /// connections, so the first real turn is not the cold one, and reports how
 /// long the pass takes.
@@ -684,9 +703,22 @@ impl Pass {
                 Err(error) => format!(" | facts: {error}"),
             })
             .unwrap_or_default();
+        let mor = self
+            .mor
+            .as_ref()
+            .and_then(|outcome| match &outcome.result {
+                Ok(hits) if !hits.is_empty() => Some(format!(
+                    " | MoR: {} hit(s) at {}ms",
+                    hits.len(),
+                    outcome.at.as_millis()
+                )),
+                Ok(_) => None,
+                Err(error) => Some(format!(" | MoR: {error}")),
+            })
+            .unwrap_or_default();
         let rewrite = self.rewrite.as_ref().and_then(|slot| slot.summary()).map(|s| format!(" | {s}")).unwrap_or_default();
         let mut line = format!(
-            "[know {}ms/{}ms{over} p(lookup): {}{skills}{lookahead}{facts}{rewrite}]",
+            "[know {}ms/{}ms{over} p(lookup): {}{skills}{lookahead}{facts}{mor}{rewrite}]",
             self.took.as_millis(),
             self.budget.as_millis(),
             scores.join(" · ")
@@ -824,17 +856,24 @@ impl Pass {
         let sources = self.flagged();
         let skills = self.skills.flagged();
         let facts = self.facts_found().filter(|found| !found.hits.is_empty());
+        let mor_block = self
+            .mor
+            .as_ref()
+            .and_then(|o| o.result.as_ref().ok())
+            .and_then(|hits| crate::mor::format_lookahead_hits(hits))
+            .map(|s| format!("\n\n{s}"))
+            .unwrap_or_default();
         if sources.is_empty() && skills.is_empty() {
             // Searches that ran unasked (their question is off, or facts are
             // pushed always) come with or without a flagged source, when
             // they found something good enough.
             let archive = self.found().map(|found| found.render()).unwrap_or_default();
             let facts = facts.map(|found| found.render()).unwrap_or_default();
-            if archive.is_empty() && facts.is_empty() {
+            if archive.is_empty() && facts.is_empty() && mor_block.is_empty() {
                 return None;
             }
             return Some(format!(
-                "\n\n[HARNESS KNOWLEDGE CHECK]\nFrom the harness, not the operator: what your memory holds that matches this input.{archive}{facts}"
+                "\n\n[HARNESS KNOWLEDGE CHECK]\nFrom the harness, not the operator: what your memory holds that matches this input.{archive}{facts}{mor_block}"
             ));
         }
         let mut block = String::from(
@@ -884,6 +923,9 @@ impl Pass {
         }
         if let Some(found) = facts {
             block.push_str(&found.render());
+        }
+        if !mor_block.is_empty() {
+            block.push_str(&mor_block);
         }
         Some(block)
     }
@@ -1199,11 +1241,11 @@ fn run(
     shortlist: Shortlist,
     lookahead: Option<Lookahead>,
 ) -> Pass {
-    run_with(url, config, conversation, input, shortlist, lookahead, None)
+    run_with(url, config, conversation, input, shortlist, lookahead, None, None)
 }
 
-/// `run`, with the fact lookahead too: it searches once the world-model or
-/// the archive noul flags (or at once, pushing always), beside the rest.
+/// `run`, with the fact and MoR lookaheads too: they run beside the rest.
+#[allow(clippy::too_many_arguments)]
 fn run_with(
     url: &str,
     config: &Config,
@@ -1212,11 +1254,19 @@ fn run_with(
     shortlist: Shortlist,
     lookahead: Option<Lookahead>,
     facts: Option<crate::memory::recall_push::FactLookahead>,
+    mor_search: Option<MorLookahead>,
 ) -> Pass {
     let started = Instant::now();
     let state = state_block(conversation, input);
     let client = client();
 
+    let mor_found = mor_search.map(|search| {
+        let (found_tx, found_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = found_tx.send((started.elapsed(), search()));
+        });
+        found_rx
+    });
     // The lookahead waits for the archive noul and then searches, so most of
     // it runs beside the other nouls. It is on a thread of its own rather than
     // in the scope below because a search that overruns is abandoned: the
@@ -1323,6 +1373,7 @@ fn run_with(
     let deadline = Instant::now() + wait;
     let lookahead = found.and_then(|rx| collect_lookahead(rx, config.lookahead_budget, started));
     let facts = facts_found.and_then(|rx| collect_lookahead(rx, deadline.saturating_duration_since(Instant::now()), started));
+    let mor = mor_found.and_then(|rx| collect_lookahead(rx, deadline.saturating_duration_since(Instant::now()), started));
 
     let mut answers = Vec::new();
     let mut failures = Vec::new();
@@ -1337,7 +1388,7 @@ fn run_with(
             Err(error) => failures.push((noul.source, error)),
         }
     }
-    Pass { answers, failures, timings, took, budget: config.budget, skills, lookahead, facts, rewrite: None }
+    Pass { answers, failures, timings, took, budget: config.budget, skills, lookahead, facts, mor, rewrite: None }
 }
 
 /// What the lookahead found, waiting at most `budget` after the nouls are

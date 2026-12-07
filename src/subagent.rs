@@ -761,7 +761,9 @@ impl crate::subagent::context::Stubs for Results {
                     _ => Some(llm::reread_stub(name, arguments)),
                 }
             }
-            "skill_list" | "skill_read" | "board_list" | "board_read" => Some(llm::reread_stub(name, arguments)),
+            "skill_list" | "skill_read" | "board_list" | "board_read" | "mor_list" | "mor_search" | "mor_get" => {
+                Some(llm::reread_stub(name, arguments))
+            }
             _ => None,
         }
     }
@@ -1006,6 +1008,7 @@ fn worker_tools(with_boards: bool) -> Vec<ToolDefinition> {
     }
     tools.extend(crate::vm::netboxes::worker_tool_definitions());
     tools.extend(crate::skills::tool_definitions());
+    tools.extend(crate::mor::worker_tool_definitions());
     tools.push(ToolDefinition::function("result_read",
         format!("Read back one of your own earlier tool results by the result_ref a truncated result gives \
 (the part it left out is its omitted_range). With pattern: the lines containing it (case-insensitive, literal) and \
@@ -1741,7 +1744,7 @@ fn audit(tx: &mpsc::Sender<WorkerEvent>, record: serde_json::Value) -> Result<u6
 
 fn scoped_call(call: &ToolCall, boards: bool) -> Result<ToolCall, Box<dyn Error>> {
     let name = call.function.name.as_str();
-    if matches!(name,"skill_list"|"skill_read"|"result_read") || (boards && is_worker_board_tool(name)) || crate::audit::tools::WORKER_TOOLS.contains(&name) {return Ok(call.clone());}
+    if matches!(name,"skill_list"|"skill_read"|"result_read") || crate::mor::worker_handles(name) || (boards && is_worker_board_tool(name)) || crate::audit::tools::WORKER_TOOLS.contains(&name) {return Ok(call.clone());}
     if !matches!(name, "vm_exec" | "shell_type" | "shell_key" | "shell_read") {
         return Err(format!("worker tool not permitted: {name}").into());
     }
@@ -2059,6 +2062,8 @@ re-issue this call if it is still needed"}).to_string()));
                             if name == "vm_exec" || name.starts_with("shell_") { shell.netbox = true; }
                             let execution = if matches!(name,"skill_list"|"skill_read") {
                                 crate::skills::execute(&scoped)
+                            } else if crate::mor::worker_handles(name) {
+                                crate::mor::execute_worker(&scoped, None)
                             } else if name == "result_read" {
                                 // A digest's id puts its originals back in place.
                                 match read_ref(&scoped.function.arguments).filter(|id| folder.is_digest(id)) {

@@ -176,10 +176,12 @@ fn is_page(path: &str) -> bool {
     path.starts_with("projects/") && !path.contains("/.trash/") && path.ends_with(".md")
 }
 
-/// The projects' own files: no note for the agent of each change (the
-/// agent's work writes them; the projects tools read them).
+/// The projects' own files and MoR `rag/` drops: no note for the agent of each
+/// change (projects tools and MoR emit their own compact status lines).
 fn quiet(path: &str) -> bool {
-    path.starts_with("projects/") && (is_log(path) || path.split('/').any(|part| part.starts_with('.')))
+    path.starts_with("rag/")
+        || (path.starts_with("projects/")
+            && (is_log(path) || path.split('/').any(|part| part.starts_with('.'))))
 }
 
 /// Where a page's last version in step is kept, for the three-way merge.
@@ -210,24 +212,42 @@ fn forget_base(root: &Path, path: &str) {
     let _ = std::fs::remove_file(root.join(BASES).join(path));
 }
 
+/// Dedicated file cap for `rag/` so large MoR corpora never crowd out regular
+/// shared files or `projects/`.
+const MAX_RAG_FILES: usize = 3_000;
+
 /// The operator's folder: its files by path inside it.
 pub(crate) fn scan(root: &Path) -> BTreeMap<String, LocalFile> {
     let mut found = BTreeMap::new();
+    let mut regular_count = 0usize;
+    let mut rag_count = 0usize;
     let mut stack = vec![(root.to_path_buf(), String::new(), 0usize)];
     while let Some((dir, prefix, depth)) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.filter_map(Result::ok) {
             let Ok(name) = entry.file_name().into_string() else { continue };
-            if skipped(&prefix, &name) || found.len() >= MAX_FILES {
+            if skipped(&prefix, &name) {
                 continue;
             }
             let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else { continue };
             let path = format!("{prefix}{name}");
+            let is_rag = path == "rag" || path.starts_with("rag/");
             if metadata.is_dir() {
                 if depth + 1 < DEPTH {
                     stack.push((entry.path(), format!("{path}/"), depth + 1));
                 }
             } else if metadata.is_file() {
+                if is_rag {
+                    if rag_count >= MAX_RAG_FILES {
+                        continue;
+                    }
+                    rag_count += 1;
+                } else {
+                    if regular_count >= MAX_FILES {
+                        continue;
+                    }
+                    regular_count += 1;
+                }
                 found.insert(path, LocalFile { sig: signature(&metadata), bytes: metadata.len() });
             }
         }

@@ -88,7 +88,10 @@ pub fn make(root: &Path, into: &Path, keep: usize, force: bool) -> Result<Option
         last(|last| last.problem = Some(problem.clone()));
         return Err(problem);
     }
-    let listing = crate::share::sync::listing(root);
+    let listing: Vec<(String, String)> = crate::share::sync::listing(root)
+        .into_iter()
+        .filter(|(path, _)| !path.starts_with("rag/"))
+        .collect();
     if !force && last(|last| last.made.is_some() && last.listing == listing) {
         return Ok(None);
     }

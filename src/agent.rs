@@ -662,6 +662,7 @@ where
                 "skill_list" | "skill_read" | "skill_write" | "skill_delete" => {
                     crate::skills::execute_with_write(&call)
                 }
+                name if crate::mor::handles(name) => crate::mor::execute(&call),
 
                 name if threads::handles(name) => threads::execute(threads_store, &call),
 

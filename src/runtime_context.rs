@@ -303,6 +303,12 @@ fn build_inner(
 
     // Refresh only when reconstructing runtime context (startup / after sleep).
     // Keep the base prompt stable for sleep fingerprints and ordinary turns.
+    let mor_raw = crate::mor::context_block();
+    let mor = if mor_raw.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{mor_raw}")
+    };
     append_catalogs(
         &mut system_context,
         &mut spans,
@@ -312,6 +318,7 @@ fn build_inner(
             } else {
                 String::new()
             },
+            mor,
             world_model: crate::world_model::runtime_catalog(memory)?,
             // Connected MCP servers and how to treat what they say; empty without any.
             mcp: crate::mcp::runtime_context(),
@@ -328,6 +335,7 @@ fn build_inner(
 /// The blocks after the archive-derived part of the system context.
 struct Catalogs {
     skills: String,
+    mor: String,
     world_model: String,
     mcp: String,
 }
@@ -342,6 +350,7 @@ struct Catalogs {
 fn append_catalogs(system_context: &mut String, spans: &mut crate::calls::SpanMarks, catalogs: Catalogs) {
     for (label, block) in [
         ("skills", catalogs.skills),
+        ("mor", catalogs.mor),
         ("world_model", catalogs.world_model),
         ("mcp", catalogs.mcp),
     ] {

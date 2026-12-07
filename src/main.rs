@@ -38,6 +38,7 @@ mod media;
 mod minecraft;
 mod mistakes;
 mod model_config;
+mod mor;
 mod notify;
 mod observation_mask;
 mod open_loops;

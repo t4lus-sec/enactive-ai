@@ -72,6 +72,18 @@ impl App {
             return Ok(CommandOutcome::Handled);
         }
 
+        // /mor ... (alias /rag ...): Mixture of RAG domain management, ingestion,
+        // source store inspection, sleep staging approval, and backfill.
+        if let Some(rest) = command
+            .strip_prefix("/mor")
+            .or_else(|| command.strip_prefix("/rag"))
+            .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+        {
+            let reply = crate::mor::handle_command(rest.trim(), &self.memory);
+            self.notify(&reply);
+            return Ok(CommandOutcome::Handled);
+        }
+
         // /mistake ...: flag a model call the agent got wrong, and review the
         // corrections. Usually typed mid-turn and handled on the keyboard
         // thread (input.rs); here at the idle prompt, or as a steer.
